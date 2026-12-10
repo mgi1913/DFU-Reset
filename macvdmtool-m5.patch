@@ -1,0 +1,23 @@
+Hôtes M4/M5 : la réponse VDM arrive quelques centaines de µs plus tard, 16 lectures immédiates la ratent.
+Repris de https://github.com/AsahiLinux/macvdmtool/pull/19 (non fusionnée au 10/12/2026).
+--- a/main.cpp
++++ b/main.cpp
+@@ -202,14 +202,15 @@ void DoVDM(HPMPluginInstance &inst, int no, std::vector<uint32_t> vdm)
+     if (inst.command(no, 'VDMs', args.str()))
+         throw failure("Failed to send VDM\n");
+
+     int i;
+-    for (i = 0; i < 16; i++) {
++    for (i = 0; i < 2000; i++) {
+         rs = inst.readRegister(no, 0x4d);
+         if ((uint8_t)rs[0] != rxst)
+             break;
++        usleep(1000);
+     }
+-    if (i >= 16)
+-        throw failure("Did not get a reply to VDM\n");
++    if (i >= 2000)
++        throw failure("Did not get a reply to VDM within 2 seconds\n");
+
+     uint32_t vdmhdr;
+     std::stringstream reply;
