@@ -1,7 +1,8 @@
-// DFU Reset v2 : met un Mac Apple Silicon éteint (relié en USB-C) en mode DFU, puis l'efface et le restaure.
+// DFU Reset : met un Mac Apple silicon éteint (relié en USB-C) en mode DFU, puis l'efface et le restaure.
 // Compilation : ./build.sh   —   Auto-test : "build/DFU Reset.app/Contents/MacOS/DFUReset" --selftest
 import SwiftUI
 import AppKit
+import UniformTypeIdentifiers
 
 let cfgutil = "/Applications/Apple Configurator.app/Contents/MacOS/cfgutil"
 let vdmtool = Bundle.main.executableURL!.deletingLastPathComponent().appendingPathComponent("macvdmtool").path
@@ -13,7 +14,7 @@ let apercu = CommandLine.arguments.contains("--apercu")
 var enFrancais = Locale.preferredLanguages.first?.lowercased().hasPrefix("fr") ?? false
 func L(_ fr: String, _ en: String) -> String { enFrancais ? fr : en }
 let versionApp = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.1"
-// Dépôt public dont la dernière release (tag « v0.2 » ou « 0.2 ») sert à vérifier les mises à jour.
+// Dépôt public dont la dernière release (tag « v1.0 » ou « 1.0 ») sert à vérifier les mises à jour.
 let depotGitHub = "Go0ners/DFU-Reset"
 
 /// true si le tag GitHub `distante` (« v » facultatif) est plus récent que `locale` (0.10 > 0.9).
@@ -61,6 +62,8 @@ struct ModeleMac: Identifiable {
 
     var id: String { nom + " " + detail }
     var estPortable: Bool { nom.hasPrefix("MacBook") }
+    /// Nom court pour les phrases : « MacBook » pour tous les portables, sinon le nom (iMac, Mac mini…).
+    var famille: String { estPortable ? "MacBook" : nom }
     var symbole: String {
         estPortable ? "laptopcomputer" : nom.hasPrefix("iMac") ? "desktopcomputer"
             : nom.hasPrefix("Mac mini") ? "macmini" : nom.hasPrefix("Mac Studio") ? "macstudio" : "macpro.gen3"
@@ -87,10 +90,10 @@ let modeles: [ModeleMac] = [
     .init(nom: "MacBook Pro 14\" / 16\"", detail: L("Tous les autres modèles", "All other models"), image: "com.apple.macbookpro-16-2021-space-gray",
           vue: L("Côté gauche", "Left side"), reperes: cote, ports: [.magsafe, .usbc, .usbc, .jack], dfu: 1,
           consigne: L("Face au côté gauche : le port USB-C le plus à gauche (à côté du MagSafe).", "Facing the left side: the leftmost USB-C port (next to MagSafe).")),
-    .init(nom: "MacBook Neo", detail: "Tous les modèles", image: "com.apple.macbookneo-citrus",
+    .init(nom: "MacBook Neo", detail: L("Tous les modèles", "All models"), image: "com.apple.macbookneo-citrus",
           vue: L("Côté gauche", "Left side"), reperes: cote, ports: [.usbc, .usbc], dfu: 0,
           consigne: L("Face au côté gauche : le port USB-C le plus à gauche.", "Facing the left side: the leftmost USB-C port.")),
-    .init(nom: "iMac", detail: L("Apple Silicon · tous", "Apple silicon · all"), image: "com.apple.imac-2024-blue",
+    .init(nom: "iMac", detail: L("Apple silicon · tous", "Apple silicon · all"), image: "com.apple.imac-2024-blue",
           vue: L("Dos", "Back"), reperes: dos, ports: [.usbc, .usbc, .usbc, .usbc], dfu: 3,
           consigne: L("Face au dos : le port USB-C le plus à droite.", "Facing the back: the rightmost USB-C port.")),
     .init(nom: "Mac mini", detail: "M1, M2 · 2020 – 2023", image: "com.apple.macmini-2020",
@@ -99,7 +102,7 @@ let modeles: [ModeleMac] = [
     .init(nom: "Mac mini", detail: L("M4 et après · 2024 et après", "M4 and later · 2024 and later"), image: "com.apple.macmini-2024",
           vue: L("Dos", "Back"), reperes: dos, ports: [.usbc, .usbc, .usbc], dfu: 1,
           consigne: L("Face au dos : le port USB-C du milieu.", "Facing the back: the middle USB-C port.")),
-    .init(nom: "Mac Studio", detail: "Tous les modèles", image: "com.apple.macstudio",
+    .init(nom: "Mac Studio", detail: L("Tous les modèles", "All models"), image: "com.apple.macstudio",
           vue: L("Dos", "Back"), reperes: dos, ports: [.usbc, .usbc, .usbc, .usbc], dfu: 3,
           consigne: L("Face au dos : le port USB-C le plus à droite.", "Facing the back: the rightmost USB-C port.")),
     .init(nom: "Mac Pro", detail: L("Tour", "Tower"), image: "com.apple.macpro-2019",
@@ -117,6 +120,7 @@ struct PortUSB: Equatable {
     let rid: Int?  // n° du contrôleur hpmN = RID que macvdmtool accepte dans MACVDMTOOL_RID
     var actif = false
     var transports: [String] = []
+    var mac = false  // l'appareil branché s'annonce comme un Mac (identité USB-PD « Macintosh »), éteint ou en DFU
 }
 
 /// Ports USB-C / MagSafe de ce Mac, lus dans `ioreg -l -w0`.
@@ -136,6 +140,7 @@ func portsUSB(_ ioreg: String) -> [PortUSB] {
             }
         } else if let i = courant {
             if l.contains("\"ConnectionActive\" = Yes") { ports[i].actif = true }
+            if l.contains("\"SOPMfgString\" = \"Macintosh\"") { ports[i].mac = true }
             if let m = l.firstMatch(of: #/"TransportsActive" = \((.*)\)/#) {
                 ports[i].transports = m.1.matches(of: #/"([^"]+)"/#).map { String($0.1) }
             }
@@ -144,17 +149,37 @@ func portsUSB(_ ioreg: String) -> [PortUSB] {
     return ports
 }
 
-/// Ports USB-C branchés, ceux qui ressemblent à un Mac éteint (fil CC seul) d'abord, le dock et le reste ensuite.
+/// Ports USB-C branchés : un Mac identifié d'abord, puis ce qui ressemble à un Mac éteint (fil CC seul), le dock et le reste ensuite.
 /// La commande DFU est un message propre à Apple : un dock ou un chargeur tiers l'ignore.
 func candidatsDFU(_ ports: [PortUSB]) -> [PortUSB] {
     ports.filter { $0.actif && $0.rid != nil && $0.nom.contains("USB-C") }
-        .sorted { $0.transports.count < $1.transports.count }
+        .sorted { ($0.mac ? 0 : 1, $0.transports.count) < ($1.mac ? 0 : 1, $1.transports.count) }
 }
 
 struct Appareil: Equatable {
     let ecid: String
     let type: String
     var estMac: Bool { type.contains("Mac") }
+    var nom: String { nomMac(type) ?? type }
+}
+
+/// Type matériel de macOS pour un identifiant (« Mac17,2 » → com.apple.macbookpro-14-2025, « MacBook Pro ») ; nil si ce macOS ne le connaît pas.
+func typeMac(_ identifiant: String) -> UTType? {
+    guard let t = UTType(tag: identifiant, tagClass: UTTagClass(rawValue: "com.apple.device-model-code"), conformingTo: nil),
+          !t.isDynamic else { return nil }
+    return t
+}
+
+func nomMac(_ identifiant: String) -> String? { typeMac(identifiant)?.localizedDescription }
+
+/// Le Mac en DFU correspond-il au modèle choisi ? Même famille (« MacBook Pro »…) et, si les deux la précisent, même taille d'écran.
+/// Identifiant inconnu de ce macOS (Mac plus récent) : on ne peut pas vérifier, on ne bloque pas.
+func correspond(_ identifiant: String, _ nomModele: String) -> Bool {
+    guard let t = typeMac(identifiant), let famille = t.localizedDescription else { return true }
+    guard nomModele.hasPrefix(famille) else { return false }
+    let tailles = nomModele.matches(of: #/(\d\d)"/#).map { String($0.1) }
+    guard let taille = t.identifier.firstMatch(of: #/-(\d\d)-/#)?.1, !tailles.isEmpty else { return true }
+    return tailles.contains(String(taille))
 }
 
 /// Appareils vus par cfgutil (un Mac n'y apparaît qu'en DFU ou en récupération).
@@ -192,7 +217,7 @@ func diagnosticDFU(_ s: String) -> String {
                  "Administrator password cancelled: it is required to send the DFU command.")
     }
     if s.contains("No matching devices") {
-        return L("Ce Mac ne sait pas envoyer la commande DFU par câble (il faut un Mac Apple Silicon).",
+        return L("Ce Mac ne sait pas envoyer la commande DFU par câble (il faut un Mac Apple silicon).",
                  "This Mac can't send the DFU command over the cable (an Apple silicon Mac is required).")
     }
     if s.contains("VDM") || s.contains("DBMa") || s.contains("Failed") || s.contains("No connection detected") {
@@ -278,6 +303,9 @@ func lancer(_ chemin: String, _ args: [String], ligne: @escaping (String) -> Voi
     @Published var internet: Bool?        // nil = vérification en cours
     @Published var disqueLibre: Int64 = 0
     @Published var sansMotDePasse: Bool?
+    @Published var cibleReliee: Bool?     // un Mac est branché sur un port USB-C de ce Mac ; nil = pas encore lu
+    var portDuMac: String?                // dernier port où un Mac a été vu
+    var ignorerCfgutilJusqua = Date.distantPast
     var enReset = false
     let configurator = FileManager.default.isExecutableFile(atPath: cfgutil)
 
@@ -312,8 +340,8 @@ func lancer(_ chemin: String, _ args: [String], ligne: @escaping (String) -> Voi
             "-e", "do shell script \"/bin/sh -c \" & quoted form of item 1 of argv & \" sh \" & quoted form of item 2 of argv & \" \" & quoted form of item 3 of argv with administrator privileges",
             "-e", "end run", script, vdmtool, utilisateur,
         ])
-        log(code == 0 ? L("Autorisation installée : plus de mot de passe pour le DFU.", "Authorization installed: no more password for DFU.")
-            : L("Erreur : autorisation non installée : ", "Error: authorization not installed: ") + derniereLigne(sortie))
+        log(code == 0 ? L("Autorisation installée : le DFU ne demandera plus de mot de passe.", "Authorization installed: DFU no longer needs a password.")
+            : L("Erreur : l'autorisation n'a pas pu être installée. ", "Error: the authorization couldn't be installed. ") + derniereLigne(sortie))
         await verifierTout()
     }
 
@@ -327,7 +355,16 @@ func lancer(_ chemin: String, _ args: [String], ligne: @escaping (String) -> Voi
     }
 
     func rafraichir() async {
-        if configurator && !enReset { await lireMacs() }  // ne pas interroger cfgutil pendant qu'il restaure
+        // Lecture seule de l'état des ports (sans le reste de l'arbre ioreg, beaucoup plus lourd).
+        let ports = portsUSB(await lancer("/usr/sbin/ioreg", ["-l", "-w0", "-r", "-c", "AppleHPMInterfaceType10"]).1)
+        cibleReliee = ports.contains { $0.actif && $0.mac }
+        if let p = ports.first(where: { $0.actif && $0.mac }) { portDuMac = p.nom }
+        // Câble retiré du port du Mac : le port le voit tout de suite, cfgutil liste encore le Mac quelques secondes.
+        // shortcut: délai fixe de 5 s ; à remplacer par un suivi de la déconnexion USB si 5 s ne suffisent pas.
+        if !enReset, let n = portDuMac, !ports.contains(where: { $0.nom == n && $0.actif }) {
+            portDuMac = nil; macs = []; ignorerCfgutilJusqua = Date().addingTimeInterval(5)
+        }
+        if configurator && !enReset && Date() >= ignorerCfgutilJusqua { await lireMacs() }  // pas de cfgutil pendant qu'il restaure
     }
 
     func lireMacs() async {
@@ -361,8 +398,8 @@ func lancer(_ chemin: String, _ args: [String], ligne: @escaping (String) -> Voi
         }
         let ports = candidatsDFU(portsUSB(await lancer("/usr/sbin/ioreg", ["-l", "-w0"]).1))
         guard !ports.isEmpty else {
-            return fin(false, L("Aucun câble détecté : branche le Mac cible sur son port DFU avec un câble USB-C de données (USB 3 / Thunderbolt).",
-                                "No cable detected: connect the target Mac's DFU port with a USB-C data cable (USB 3 / Thunderbolt)."))
+            return fin(false, L("Aucun câble détecté : relie le port DFU du Mac cible à ce Mac avec un câble USB-C de données (USB 3 / Thunderbolt), sans hub.",
+                                "No cable detected: connect the target Mac's DFU port to this Mac with a USB-C data cable (USB 3 / Thunderbolt), no hub."))
         }
         log(L("Ports branchés : ", "Connected ports: ") + ports.map { "\($0.nom) (\($0.transports.joined(separator: ", ")))" }.joined(separator: ", "))
         var (code, sortie): (Int32, String) = (0, "")
@@ -389,7 +426,7 @@ func lancer(_ chemin: String, _ args: [String], ligne: @escaping (String) -> Voi
                  "Waiting for the target Mac in DFU (1 min max). If macOS asks to allow the accessory, click Allow."))
         for _ in 0..<20 {
             await lireMacs()
-            if let mac = macs.first { return fin(true, L("Mac cible en DFU (\(mac.type)).", "Target Mac in DFU (\(mac.type)).")) }
+            if let mac = macs.first { return fin(true, L("Mac cible en DFU (\(mac.nom)).", "Target Mac in DFU (\(mac.nom)).")) }
             try? await Task.sleep(for: .seconds(3))
         }
         fin(false, code == 0 ? diagnosticDFU("") : diagnosticDFU(sortie))
@@ -409,7 +446,7 @@ func lancer(_ chemin: String, _ args: [String], ligne: @escaping (String) -> Voi
         versPrincipal { c, l in if let x = ligneLisible(l) { c.log("  " + x) } }
     }
 
-    func effacer() async {
+    func effacer(modele nomModele: String) async {
         guard !apercu else { erreur = L("Mode aperçu : actions désactivées.", "Preview mode: actions disabled."); return }
         erreur = nil; succes = nil
         etape(L("Vérifications : Mac cible, Internet, espace disque…", "Checking: target Mac, internet, disk space…"))
@@ -417,10 +454,13 @@ func lancer(_ chemin: String, _ args: [String], ligne: @escaping (String) -> Voi
         guard macs.count == 1, let mac = macs.first else {
             return fin(false, L("Il faut exactement un Mac en DFU pour lancer l'effacement (trouvé : \(macs.count)).", "Exactly one Mac must be in DFU to erase (found: \(macs.count))."))
         }
+        guard correspond(mac.type, nomModele) else {
+            return fin(false, L("Le Mac en DFU est un \(mac.nom), pas un \(nomModele) : rien n'a été effacé.", "The Mac in DFU is a \(mac.nom), not a \(nomModele): nothing was erased."))
+        }
         let (net, _) = await lancer("/usr/bin/curl", ["-s", "-o", "/dev/null", "--max-time", "10", "https://updates.cdn-apple.com"])
         guard net == 0 else {
-            return fin(false, L("Pas d'accès aux serveurs Apple (updates.cdn-apple.com) : vérifie Internet, macOS ne pourra pas être téléchargé.",
-                                "No access to Apple servers (updates.cdn-apple.com): check the internet, macOS can't be downloaded."))
+            return fin(false, L("Pas d'accès aux serveurs Apple (updates.cdn-apple.com) : vérifie la connexion Internet, sinon macOS ne pourra pas être téléchargé.",
+                                "No access to Apple servers (updates.cdn-apple.com): check the internet connection, otherwise macOS can't be downloaded."))
         }
         let libre = espaceLibre()
         guard libre >= 25_000_000_000 else {
@@ -430,7 +470,7 @@ func lancer(_ chemin: String, _ args: [String], ligne: @escaping (String) -> Voi
         enReset = true
         etapeRestauration = L("Préparation…", "Preparing…")
         progression = 0
-        etape(L("Restauration de \(mac.type) : 30 à 90 min, ne débranche rien et ne ferme pas ce Mac.", "Restoring \(mac.type): 30 to 90 min, don't unplug anything and don't close this Mac."))
+        etape(L("Restauration du Mac cible (\(mac.nom)) : 30 à 90 min, ne débranche rien et ne ferme pas ce Mac.", "Restoring the target Mac (\(mac.nom)): 30 to 90 min, don't unplug anything and don't close this Mac."))
         // Ni veille ni verrouillage : verrouillé, ce Mac bloque le Mac cible quand il redémarre (« nouvel accessoire », erreur 4042).
         let activite = ProcessInfo.processInfo.beginActivity(
             options: [.idleSystemSleepDisabled, .idleDisplaySleepDisabled, .userInitiated], reason: "Restauration DFU")
@@ -438,7 +478,7 @@ func lancer(_ chemin: String, _ args: [String], ligne: @escaping (String) -> Voi
                                           ligne: versPrincipal { c, l in c.ligneRestauration(l) })
         ProcessInfo.processInfo.endActivity(activite)
         if code == 0 {
-            fin(true, L("Reset terminé : le Mac cible redémarre. S'il le demande, connecte-le au Wi-Fi pour l'activer "
+            fin(true, L("Réinitialisation terminée : le Mac cible redémarre. S'il le demande, connecte-le au Wi-Fi pour l'activer "
                         + "(et, si le verrouillage d'activation était actif, le compte Apple de son ancien propriétaire), puis suis l'assistant de configuration.",
                         "Reset complete: the target Mac is restarting. If asked, connect it to Wi-Fi to activate it "
                         + "(and, if Activation Lock was on, its previous owner's Apple Account), then follow Setup Assistant."))
@@ -508,81 +548,273 @@ struct APropos: View {
     }
 }
 
+/// Face du Mac où se trouve le port DFU, dessinée à l'échelle (mm) d'après les illustrations d'Apple (support.apple.com/120694),
+/// qu'on ne peut pas embarquer. Portable : vue rapprochée de l'arrière du côté gauche, comme chez Apple.
 struct SchemaPorts: View {
     let modele: ModeleMac
+    @Environment(\.colorScheme) var theme
+
+    static let largeur: CGFloat = 340
+    let k: CGFloat = 3.4  // points par mm : 100 mm de tranche visibles
+
+    var aluminium: LinearGradient {
+        LinearGradient(colors: theme == .dark ? [Color(white: 0.46), Color(white: 0.36)] : [Color(white: 0.91), Color(white: 0.84)],
+                       startPoint: .top, endPoint: .bottom)
+    }
+    var arete: Color { theme == .dark ? Color(white: 0.58) : Color(white: 0.70) }
+    var portsVerticaux: Bool { modele.nom == "iMac" || modele.image == "com.apple.macpro-2019" }
+    var hauteur: CGFloat { modele.estPortable ? (modele.nom.hasPrefix("MacBook Pro") ? 10.5 : 8.5) * k : 60 }
+
+    /// Taille (mm) de l'ouverture, à plat.
+    func taille(_ c: Connecteur) -> CGSize {
+        switch c {
+        case .usbc: CGSize(width: 8.6, height: 3.0)
+        case .magsafe: CGSize(width: 18.2, height: 3.5)
+        case .jack: CGSize(width: 4.2, height: 4.2)
+        case .bouton: CGSize(width: 12, height: 12)
+        }
+    }
+
+    /// Centre de chaque port (points depuis le bord gauche de la vue).
+    /// Portable : écarts mesurés sur le MacBook Pro d'Apple (arrière→MagSafe 28,7 mm, MagSafe→USB-C 19, USB-C→USB-C 15,5,
+    /// USB-C→prise casque 13,3) ; sans MagSafe, premier USB-C à 20 mm. Bureau : groupe centré, écart 14,6 mm (iMac d'Apple).
+    var centres: [CGFloat] {
+        var mm: [Double] = []
+        for (i, c) in modele.ports.enumerated() {
+            guard let prec = i > 0 ? modele.ports[i - 1] : nil, let x = mm.last else {
+                mm.append(modele.estPortable ? (c == .magsafe ? 28.7 : 20) : 0); continue
+            }
+            switch (prec, c) {
+            case (.magsafe, _): mm.append(x + 19)
+            case (_, .jack): mm.append(x + 13.3)
+            case (.bouton, _): mm.append(x + 28)
+            default: mm.append(x + (modele.estPortable && modele.ports.contains(.magsafe) ? 15.5 : 14.6))
+            }
+        }
+        if modele.estPortable { return mm.map { 6 + $0 * k } }
+        let decalage = (Self.largeur - (mm.last ?? 0) * k) / 2
+        return mm.map { decalage + $0 * k }
+    }
 
     var body: some View {
+        let xs = centres
         VStack(spacing: 6) {
             Text(modele.vue.uppercased()).font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
-            HStack(alignment: .top, spacing: 18) {
+            ZStack(alignment: .topLeading) {
+                boitier
                 ForEach(modele.ports.indices, id: \.self) { i in
-                    let dfu = i == modele.dfu
-                    VStack(spacing: 5) {
-                        connecteur(modele.ports[i]).foregroundStyle(dfu ? Color.accentColor : Color.secondary.opacity(0.55))
-                        Text("DFU").font(.caption2.bold()).foregroundStyle(Color.accentColor).opacity(dfu ? 1 : 0)
-                    }
+                    port(modele.ports[i], dfu: i == modele.dfu)
+                        .rotationEffect(.degrees(portsVerticaux && modele.ports[i] != .bouton ? 90 : 0))
+                        .position(x: xs[i], y: hauteur / 2)
                 }
             }
-            .padding(.horizontal, 30).padding(.top, 16).padding(.bottom, 8)
-            .background(RoundedRectangle(cornerRadius: 12).fill(.quaternary.opacity(0.6)))
-            HStack {
-                Text(modele.reperes.0)
-                Spacer()
-                Text(modele.reperes.1)
+            .frame(width: Self.largeur, height: hauteur)
+            .padding(.top, 8)  // place pour l'anneau DFU
+            ZStack {
+                VStack(spacing: 1) {
+                    Image(systemName: "arrowtriangle.up.fill").font(.system(size: 7))
+                    Text("DFU").font(.caption2.bold())
+                }
+                .foregroundStyle(Color.accentColor).fixedSize()
+                .position(x: xs[modele.dfu], y: 12)
             }
-            .font(.caption2).foregroundStyle(.tertiary)
+            .frame(width: Self.largeur, height: 24)
+            if !modele.reperes.0.isEmpty {
+                HStack { Text(modele.reperes.0); Spacer(); Text(modele.reperes.1) }
+                    .font(.caption2).foregroundStyle(.tertiary)
+            }
         }
-        .frame(width: 300)
+        .frame(width: Self.largeur)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(modele.consigne)
     }
 
-    @ViewBuilder func connecteur(_ c: Connecteur) -> some View {
-        switch c {
-        case .usbc: Capsule().frame(width: 30, height: 11)
-        case .magsafe: Capsule().frame(width: 42, height: 11)
-        case .jack: Circle().frame(width: 11, height: 11)
-        case .bouton: Image(systemName: "power").font(.system(size: 14, weight: .semibold))
+    /// Portable : tranche coupée à droite (elle continue vers l'avant) ; bureau : la face entière.
+    @ViewBuilder var boitier: some View {
+        if modele.estPortable {
+            UnevenRoundedRectangle(topLeadingRadius: 3, bottomLeadingRadius: hauteur * 0.4)
+                .fill(aluminium)
+                .overlay(UnevenRoundedRectangle(topLeadingRadius: 3, bottomLeadingRadius: hauteur * 0.4).strokeBorder(arete, lineWidth: 1))
+                .frame(width: Self.largeur + 20, height: hauteur)
+                .frame(width: Self.largeur, alignment: .leading).clipped()
+                .mask(LinearGradient(stops: [.init(color: .black, location: 0.8), .init(color: .clear, location: 1)],
+                                     startPoint: .leading, endPoint: .trailing))
+        } else {
+            RoundedRectangle(cornerRadius: 12).fill(aluminium)
+                .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(arete, lineWidth: 1))
+        }
+    }
+
+    @ViewBuilder func port(_ c: Connecteur, dfu: Bool) -> some View {
+        let t = taille(c), l = t.width * k, h = t.height * k
+        Group {
+            switch c {
+            case .usbc:
+                RoundedRectangle(cornerRadius: h / 2).fill(Color(white: 0.12))
+                    .overlay(RoundedRectangle(cornerRadius: h / 2).fill(Color(white: 0.04)).padding(2))
+                    .overlay(Capsule().fill(Color(white: 0.62)).frame(width: l * 0.6, height: 1.3))  // languette
+            case .magsafe:
+                Capsule().fill(theme == .dark ? Color(white: 0.30) : Color(white: 0.78))
+                    .overlay(Capsule().strokeBorder(arete, lineWidth: 1))
+                    .overlay(
+                        Capsule().fill(Color(white: 0.16)).frame(width: l * 0.65, height: h * 0.45)
+                            .overlay(HStack(spacing: l * 0.07) { ForEach(0..<5, id: \.self) { _ in Circle().fill(.white).frame(width: 2.6, height: 2.6) } })
+                    )
+            case .jack:
+                Circle().fill(Color(white: 0.12)).overlay(Circle().strokeBorder(Color(white: 0.6), lineWidth: 1).padding(-1.5))
+            case .bouton:
+                Circle().fill(aluminium).overlay(Circle().strokeBorder(arete, lineWidth: 1))
+                    .overlay(Image(systemName: "power").font(.system(size: 15, weight: .semibold)).foregroundStyle(Color(white: 0.2)))
+            }
+        }
+        .frame(width: l, height: h)
+        .overlay {
+            if dfu {  // anneau bleu, comme sur les illustrations d'Apple
+                RoundedRectangle(cornerRadius: h / 2 + 6).strokeBorder(.white, lineWidth: 2).padding(-5)
+                    .overlay(RoundedRectangle(cornerRadius: h / 2 + 8).strokeBorder(Color.accentColor, lineWidth: 3).padding(-8))
+            }
         }
     }
 }
 
-struct LigneVerif: View {
+/// Une ligne de « Avant de commencer ».
+struct Verif: Identifiable {
+    let id: String
     let ok: Bool?  // nil = vérification en cours
-    let texte: String
     var avertissement = false  // ⚠️ au lieu de ❌ quand ce n'est pas bloquant
+    let texte: String
+    var aide: String? = nil
+    var action: (titre: String, faire: () -> Void)? = nil
+}
+
+struct LigneVerif: View {
+    let v: Verif
 
     var body: some View {
         HStack(spacing: 8) {
             Group {
-                if let ok {
-                    Image(systemName: ok ? "checkmark.circle.fill" : avertissement ? "exclamationmark.triangle.fill" : "xmark.circle.fill")
-                        .foregroundStyle(ok ? Color.green : avertissement ? Color.orange : Color.red)
+                if let ok = v.ok {
+                    Image(systemName: ok ? "checkmark.circle.fill" : v.avertissement ? "exclamationmark.triangle.fill" : "xmark.circle.fill")
+                        .foregroundStyle(ok ? Color.green : v.avertissement ? Color.orange : Color.red)
                 } else {
                     ProgressView().controlSize(.mini)
                 }
             }
             .frame(width: 16)
-            Text(texte).font(.callout)
+            Text(v.texte).font(.callout)
+            if let a = v.action { Button(a.titre, action: a.faire).controlSize(.small) }
         }
+        .help(v.aide ?? "")
     }
 }
 
-struct Section<Contenu: View>: View {
+extension View {
+    /// Carte façon Réglages Système (fond discret + liseré), commune à toute l'app ; `active` = sélectionnée.
+    func carte(active: Bool = false) -> some View {
+        background(RoundedRectangle(cornerRadius: 10).fill(active ? Color.accentColor.opacity(0.12) : Color.primary.opacity(0.035)))
+            .overlay(RoundedRectangle(cornerRadius: 10)
+                .strokeBorder(active ? Color.accentColor : Color.primary.opacity(0.09), lineWidth: active ? 1.5 : 1))
+    }
+}
+
+/// Une étape numérotée ; la pastille devient une coche verte une fois l'étape faite.
+struct Etape<Contenu: View>: View {
     let numero: Int
     let titre: String
+    var fait = false
     @ViewBuilder let contenu: Contenu
 
     var body: some View {
-        HStack(alignment: .top, spacing: 14) {
-            Text("\(numero)").font(.callout.bold()).frame(width: 26, height: 26)
-                .background(Circle().fill(.quaternary))
-            VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 10) {
+                Image(systemName: fait ? "checkmark.circle.fill" : "\(numero).circle.fill")
+                    .font(.title2).foregroundStyle(fait ? Color.green : Color.accentColor)
+                    .frame(width: 24)
                 Text(titre).font(.headline)
-                contenu
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
+            contenu.padding(.leading, 34)  // aligné sous le titre
         }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .carte()
+    }
+}
+
+/// Une touche de clavier dessinée (symbole, et son nom en dessous).
+struct Touche: View {
+    let symbole: String
+    var nom = ""
+    var sf = false  // symbole SF plutôt que caractère
+
+    var body: some View {
+        VStack(spacing: 2) {
+            if sf { Image(systemName: symbole).font(.system(size: 13, weight: .medium)) }
+            else { Text(symbole).font(.system(size: 15, weight: .medium)) }
+            if !nom.isEmpty { Text(nom).font(.system(size: 9, weight: .medium)).foregroundStyle(.secondary) }
+        }
+        .frame(minWidth: 46, minHeight: 40)
+        .padding(.horizontal, 4)
+        .background(RoundedRectangle(cornerRadius: 7).fill(Color(nsColor: .controlBackgroundColor))
+            .shadow(color: .black.opacity(0.18), radius: 0.5, y: 1))
+        .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(Color.primary.opacity(0.12)))
+    }
+}
+
+/// Mode d'emploi du DFU à la main, seulement pour le type de Mac choisi.
+struct DFUManuel: View {
+    let portable: Bool
+
+    func etape(_ n: Int, _ texte: String, @ViewBuilder touches: () -> some View = { EmptyView() }) -> some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: "\(n).circle.fill").font(.title3).foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 8) {
+                Text(LocalizedStringKey(texte)).fixedSize(horizontal: false, vertical: true)
+                touches()
+            }
+        }
+    }
+
+    func groupe(_ legende: String, @ViewBuilder _ touches: () -> some View) -> some View {
+        VStack(spacing: 4) {
+            HStack(spacing: 4) { touches() }
+            Text(legende).font(.caption2).foregroundStyle(.secondary).fixedSize()
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(L("Passer en DFU à la main", "Enter DFU manually")).font(.headline)
+                Text(portable ? L("Mac éteint, câble branché sur son port DFU.", "Mac turned off, cable plugged into its DFU port.")
+                     : L("Câble branché sur son port DFU.", "Cable plugged into its DFU port.")).font(.callout).foregroundStyle(.secondary)
+            }
+            if portable {
+                etape(1, L("Maintiens ces quatre touches pendant **10 secondes**.", "Hold these four keys for **10 seconds**.")) {
+                    HStack(alignment: .top, spacing: 10) {
+                        groupe(L("à gauche", "left")) { Touche(symbole: "⌃", nom: "control"); Touche(symbole: "⌥", nom: "option") }
+                        Text("+").foregroundStyle(.secondary).padding(.top, 10)
+                        groupe(L("à droite", "right")) { Touche(symbole: "⇧", nom: "shift") }
+                        Text("+").foregroundStyle(.secondary).padding(.top, 10)
+                        groupe(L("alimentation", "power")) { Touche(symbole: "power", sf: true) }
+                    }
+                }
+                etape(2, L("Relâche tout **sauf** le bouton d'alimentation, garde-le encore **10 secondes**.",
+                           "Release everything **except** the power button, keep holding it for **10 more seconds**.")) {
+                    Touche(symbole: "power", sf: true)
+                }
+            } else {
+                etape(1, L("Débranche le Mac du secteur.", "Unplug the Mac from power."))
+                etape(2, L("Maintiens le bouton d'alimentation et rebranche le Mac.", "Hold the power button and plug the Mac back in.")) {
+                    Touche(symbole: "power", sf: true)
+                }
+                etape(3, L("Relâche après **3 secondes**.", "Release after **3 seconds**."))
+            }
+            Label(L("L'écran reste noir : c'est normal. Le Mac apparaît ici dès qu'il est en DFU.",
+                    "The screen stays black: that's normal. The Mac shows up here once it's in DFU."), systemImage: "info.circle")
+                .font(.callout).foregroundStyle(.secondary)
+        }
+        .padding(18)
+        .frame(width: 400)
     }
 }
 
@@ -592,10 +824,15 @@ struct Fenetre: View {
     @AppStorage("journalVisible") var journalVisible = false
     @State var confirmer = false
     @State var choisi = false
-    @State var aPropos = false  // écran de choix du modèle à chaque lancement
+    @State var aPropos = false
+    @State var dfuManuel = false
+    @State var verifsDeroulees = false
+    @State var afficherAvertissements = false  // masqués par défaut : le ⚠️ près du titre les révèle
 
     var modele: ModeleMac { modeles.first { $0.id == modeleID } ?? modeles[1] }
     var occupe: Bool { c.tache != nil }
+    /// Le Mac en DFU est bien du modèle choisi (sinon l'effacement est bloqué).
+    var bonMac: Bool { c.macs.first.map { correspond($0.type, modele.nom) } ?? true }
 
     var ecranChoix: some View {
         VStack(alignment: .leading, spacing: 20) {
@@ -603,8 +840,93 @@ struct Fenetre: View {
                 Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 56, height: 56)
                 Text(L("Quel Mac veux-tu réinitialiser ?", "Which Mac do you want to reset?")).font(.title.bold())
             }
+            avantDeCommencer
             groupe(L("Portables", "Laptops"), modeles.filter(\.estPortable))
             groupe(L("Mac de bureau", "Desktops"), modeles.filter { !$0.estPortable })
+        }
+    }
+
+    var verifs: [Verif] { [
+        Verif(id: "configurator", ok: c.configurator, texte: c.configurator ? L("Apple Configurator installé", "Apple Configurator installed")
+              : L("Apple Configurator manquant : installe-le depuis l'App Store", "Apple Configurator missing: install it from the App Store")),
+        Verif(id: "internet", ok: c.internet, texte: c.internet == false
+              ? L("Pas d'accès aux serveurs Apple : macOS ne pourra pas être téléchargé", "No access to Apple servers: macOS can't be downloaded")
+              : L("Accès aux serveurs Apple", "Access to Apple servers")),
+        Verif(id: "disque", ok: c.disqueLibre >= 25_000_000_000, texte: L("\(c.disqueLibre / 1_000_000_000) Go libres (25 Go nécessaires)", "\(c.disqueLibre / 1_000_000_000) GB free (25 GB needed)")),
+        Verif(id: "motDePasse", ok: c.sansMotDePasse, avertissement: true,
+              texte: c.sansMotDePasse == true ? L("Mode DFU sans mot de passe", "DFU without a password")
+              : L("Mot de passe demandé à chaque passage en DFU", "Password required each time DFU is used"),
+              aide: c.sansMotDePasse == false ? L("Installe macvdmtool dans /usr/local/libexec/dfureset et une règle sudo limitée à cet outil",
+                      "Installs macvdmtool in /usr/local/libexec/dfureset and a sudo rule limited to this tool") : nil,
+              action: c.sansMotDePasse == false ? (L("Autoriser une fois pour toutes", "Authorize once and for all"), { Task { await c.autoriserUneFois() } }) : nil),
+        Verif(id: "accessoires", ok: false, avertissement: true,
+              texte: L("Mets « Autoriser les accessoires à se connecter » sur « Automatiquement au déverrouillage »",
+                       "Set \"Allow accessories to connect\" to \"Automatically When Unlocked\""),
+              aide: L("Sinon macOS peut bloquer le Mac cible quand il redémarre pendant la restauration. Ce réglage reste protégé quand ce Mac est verrouillé, et l'app l'empêche de se verrouiller pendant la restauration. macOS ne laisse pas une app vérifier ce réglage.",
+                      "Otherwise macOS may block the target Mac when it restarts during the restore. This setting stays protected while this Mac is locked, and the app keeps it from locking during the restore. macOS doesn't let an app check this setting."),
+              // Ancre « Security » : section qui contient ce réglage (PrivacySecurity.searchTerms).
+              action: (L("Ouvrir ce réglage", "Open this setting"), {
+                  NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Security")!)
+              })),
+        Verif(id: "veille", ok: true, texte: L("Veille et verrouillage de ce Mac bloqués pendant la restauration", "This Mac won't sleep or lock during the restore")),
+    ] }
+
+    /// Lignes de détail sous le résumé. Repliée : seulement les erreurs et (sur demande) les avertissements,
+    /// rien tant qu'une vérification est en cours (le résumé l'indique ; évite un « 0 Go libres » rouge furtif).
+    func visible(_ v: Verif) -> Bool {
+        if verifsDeroulees { return true }
+        if verifs.contains(where: { $0.ok == nil }) || v.ok != false { return false }
+        return !v.avertissement || afficherAvertissements
+    }
+
+    func boutonIcone(_ symbole: String, aide: String, couleur: Color = .secondary, texte: String? = nil, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 3) { Image(systemName: symbole); if let texte { Text(texte) } }.foregroundStyle(couleur)
+        }
+        .buttonStyle(.borderless).help(aide)
+        .onHover { $0 ? NSCursor.pointingHand.push() : NSCursor.pop() }
+    }
+
+    /// Même mise en forme que les groupes « Portables » / « Mac de bureau » : titre seul, puis une carte
+    /// dont la première ligne résume l'état, avec les actions en icônes à droite.
+    var avantDeCommencer: some View {
+        let affichees = verifs.filter(visible)
+        let enCours = verifs.contains { $0.ok == nil }
+        let erreurs = verifs.filter { $0.ok == false && !$0.avertissement }.count
+        let avertissements = verifs.filter { $0.ok == false && $0.avertissement }.count
+        return VStack(alignment: .leading, spacing: 8) {
+            Text(L("Avant de commencer", "Before you start")).font(.headline)
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 14) {
+                    if enCours {
+                        HStack(spacing: 8) { ProgressView().controlSize(.small); Text(L("Vérification…", "Checking…")) }
+                    } else if erreurs > 0 {
+                        Label(erreurs == 1 ? L("1 problème à régler", "1 issue to fix") : L("\(erreurs) problèmes à régler", "\(erreurs) issues to fix"), systemImage: "xmark.circle.fill").foregroundStyle(.red)
+                    } else {
+                        Label(L("Tout est prêt", "All set"), systemImage: "checkmark.circle.fill").foregroundStyle(.green)
+                    }
+                    Spacer()
+                    if avertissements > 0 && !verifsDeroulees {
+                        boutonIcone("exclamationmark.triangle.fill",
+                                    aide: afficherAvertissements ? L("Masquer les avertissements", "Hide warnings")
+                                        : L("Afficher les avertissements", "Show warnings"),
+                                    couleur: .orange, texte: "\(avertissements)") { afficherAvertissements.toggle() }
+                    }
+                    boutonIcone("arrow.clockwise", aide: L("Revérifier", "Check again")) { Task { await c.verifierTout() } }
+                    boutonIcone(verifsDeroulees ? "chevron.up" : "chevron.down",
+                                aide: verifsDeroulees ? L("Réduire", "Collapse") : L("Afficher toutes les vérifications", "Show all checks")) {
+                        verifsDeroulees.toggle()
+                    }
+                }
+                .font(.callout)
+                if !affichees.isEmpty {
+                    Divider()
+                    ForEach(affichees) { LigneVerif(v: $0) }
+                }
+            }
+            .padding(10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .carte()
         }
     }
 
@@ -624,8 +946,7 @@ struct Fenetre: View {
                         }
                         .padding(10)
                         .frame(maxWidth: .infinity, minHeight: 54)
-                        .background(RoundedRectangle(cornerRadius: 10)
-                            .fill(m.id == modeleID ? Color.accentColor.opacity(0.15) : Color.secondary.opacity(0.08)))
+                        .carte(active: m.id == modeleID)
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
@@ -636,13 +957,12 @@ struct Fenetre: View {
 
     /// Barre du bas, séparée comme la barre de titre.
     var piedDePage: some View {
-        HStack {
-            Button("Version \(versionApp)") { aPropos = true }
-                .buttonStyle(.link)
-                .popover(isPresented: $aPropos, arrowEdge: .top) { APropos() }
-            Spacer()
-            Link("Contact", destination: URL(string: "mailto:maxime@gnrs.ca")!)
-        }
+        Button("DFU Reset v\(versionApp)") { aPropos = true }
+            .buttonStyle(.link)
+            .help(L("À propos et mises à jour", "About and updates"))
+            .onHover { $0 ? NSCursor.pointingHand.push() : NSCursor.pop() }  // .pointerStyle exige macOS 15
+            .popover(isPresented: $aPropos, arrowEdge: .top) { APropos() }
+        .frame(maxWidth: .infinity)
         .font(.callout).foregroundStyle(.secondary)
         .padding(.horizontal, 20).padding(.vertical, 10)
         .background(.bar)
@@ -651,108 +971,7 @@ struct Fenetre: View {
     var body: some View {
         VStack(spacing: 0) {
         VStack(alignment: .leading, spacing: 22) {
-            if !choisi { ecranChoix } else {
-            HStack(spacing: 14) {
-                Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 56, height: 56)
-                Text("DFU Reset").font(.title.bold())
-            }
-
-            GroupBox {
-                VStack(alignment: .leading, spacing: 7) {
-                    LigneVerif(ok: c.configurator, texte: c.configurator ? L("Apple Configurator installé", "Apple Configurator installed")
-                               : L("Apple Configurator manquant : installe-le depuis l'App Store", "Apple Configurator missing: install it from the App Store"))
-                    LigneVerif(ok: c.internet, texte: c.internet == false
-                               ? L("Pas d'accès aux serveurs Apple : macOS ne pourra pas être téléchargé", "No access to Apple servers: macOS can't be downloaded")
-                               : L("Accès aux serveurs Apple", "Access to Apple servers"))
-                    LigneVerif(ok: c.disqueLibre >= 25_000_000_000, texte: L("\(c.disqueLibre / 1_000_000_000) Go libres (25 Go nécessaires)", "\(c.disqueLibre / 1_000_000_000) GB free (25 GB needed)"))
-                    HStack {
-                        LigneVerif(ok: c.sansMotDePasse, texte: c.sansMotDePasse == true ? L("Mode DFU sans mot de passe", "DFU mode without password")
-                                   : L("Mot de passe demandé à chaque passage en DFU", "Password asked each time DFU is used"), avertissement: true)
-                        if c.sansMotDePasse == false {
-                            Button(L("Autoriser une fois pour toutes", "Authorize once and for all")) { Task { await c.autoriserUneFois() } }
-                                .controlSize(.small)
-                                .help(L("Installe macvdmtool dans /usr/local/libexec/dfureset et une règle sudo limitée à cet outil",
-                                         "Installs macvdmtool in /usr/local/libexec/dfureset and a sudo rule limited to this tool"))
-                        }
-                    }
-                    HStack {
-                        LigneVerif(ok: false, texte: L("Mets « Autoriser les accessoires à se connecter » sur « Automatiquement au déverrouillage »",
-                                                        "Set \"Allow accessories to connect\" to \"Automatically When Unlocked\""), avertissement: true)
-                            .help(L("Sinon macOS peut bloquer le Mac cible quand il redémarre pendant la restauration. Ce réglage reste protégé quand ce Mac est verrouillé, et l'app l'empêche de se verrouiller pendant la restauration. macOS ne laisse pas une app vérifier ce réglage.",
-                                     "Otherwise macOS may block the target Mac when it restarts during the restore. This setting stays protected while this Mac is locked, and the app keeps it from locking during the restore. macOS doesn't let an app check this setting."))
-                        // Ancre « Security » : section qui contient ce réglage (PrivacySecurity.searchTerms).
-                        Button(L("Ouvrir ce réglage", "Open this setting")) {
-                            NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Security")!)
-                        }
-                        .controlSize(.small)
-                    }
-                    LigneVerif(ok: true, texte: L("Veille et verrouillage de ce Mac bloqués pendant la restauration", "Sleep and lock of this Mac blocked during the restore"))
-                }
-                .frame(maxWidth: .infinity, alignment: .leading).padding(6)
-            } label: {
-                HStack {
-                    Text(L("Avant de commencer", "Before you start")).font(.headline)
-                    Button(L("Revérifier", "Check again")) { Task { await c.verifierTout() } }.buttonStyle(.link).font(.callout)
-                }
-            }
-
-            Section(numero: 1, titre: L("Branche le câble", "Connect the cable")) {
-                HStack {
-                    ImageMac(modele: modele).frame(width: 34, height: 26)
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text(modele.nom).fontWeight(.medium)
-                        Text(modele.detail).font(.callout).foregroundStyle(.secondary)
-                    }
-                    Button(L("Changer", "Change")) { choisi = false }.buttonStyle(.link).disabled(occupe)
-                }
-                HStack(alignment: .center, spacing: 18) {
-                    SchemaPorts(modele: modele)
-                    Text(LocalizedStringKey(L("Branche le câble USB-C sur le port **DFU**.", "Plug the USB-C cable into the **DFU** port.")))
-                }
-            }
-
-            Section(numero: 2, titre: L("Passe-le en mode DFU", "Put it in DFU mode")) {
-                HStack(spacing: 12) {
-                    Button(L("Mettre en DFU", "Enter DFU")) { Task { await c.mettreEnDFU() } }
-                        .disabled(occupe || !c.configurator)
-                    if let mac = c.macs.first {
-                        Label(L("\(mac.type) en DFU", "\(mac.type) in DFU"), systemImage: "checkmark.circle.fill").foregroundStyle(.green)
-                    } else {
-                        Text(L("Aucun Mac en DFU pour l'instant.", "No Mac in DFU yet.")).foregroundStyle(.secondary)
-                    }
-                }
-                DisclosureGroup(L("Ça ne marche pas ? DFU manuel", "Not working? Manual DFU")) {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(LocalizedStringKey(L("**MacBook**, éteint :", "**MacBook**, turned off:")))
-                        Text(LocalizedStringKey(L("1. Maintiens **⌃ ⌥** (à gauche) **+ ⇧** (à droite) **+ ⏻** pendant 10 s.", "1. Hold **⌃ ⌥** (left) **+ ⇧** (right) **+ ⏻** for 10 s.")))
-                        Text(LocalizedStringKey(L("2. Relâche tout sauf **⏻**, garde-le encore 10 s.", "2. Release everything except **⏻**, keep holding it for 10 more s.")))
-                        Text(LocalizedStringKey(L("**Mac de bureau** : débranche-le, maintiens **⏻**, rebranche-le, relâche après 3 s.", "**Desktop Mac**: unplug it, hold **⏻**, plug it back in, release after 3 s."))).padding(.top, 4)
-                        Text(L("L'écran reste noir : c'est normal.", "The screen stays black: that's normal.")).foregroundStyle(.secondary).padding(.top, 4)
-                    }
-                    .font(.callout).padding(.top, 4)
-                }
-                .font(.callout)
-            }
-
-            Section(numero: 3, titre: L("Efface et réinstalle macOS", "Erase and reinstall macOS")) {
-                Button(L("Effacer et restaurer", "Erase and restore"), role: .destructive) { confirmer = true }
-                    .buttonStyle(.borderedProminent).tint(.red)
-                    .disabled(occupe || c.macs.count != 1)
-                if let p = c.progression {
-                    VStack(alignment: .leading, spacing: 4) {
-                        ProgressView(value: min(max(p, 0), 1))
-                        Text("\(c.etapeRestauration) — \(Int(p * 100)) %").font(.callout).foregroundStyle(.secondary)
-                    }
-                }
-            }
-
-            etat
-
-            VStack(alignment: .leading, spacing: 8) {
-                Toggle(L("Afficher le journal", "Show log"), isOn: $journalVisible).toggleStyle(.switch).controlSize(.small)
-                if journalVisible { vueJournal }
-            }
-            }
+            if !choisi { ecranChoix } else { ecranEtapes }
         }
         .padding(28)
         Divider()
@@ -770,11 +989,115 @@ struct Fenetre: View {
             }
         }
         .alert(L("Effacer complètement le Mac cible ?", "Completely erase the target Mac?"), isPresented: $confirmer) {
-            Button(L("Effacer et restaurer", "Erase and restore"), role: .destructive) { Task { await c.effacer() } }
+            Button(L("Effacer et restaurer", "Erase and restore"), role: .destructive) { Task { await c.effacer(modele: modele.nom) } }
             Button(L("Annuler", "Cancel"), role: .cancel) {}
         } message: {
-            Text(L("Toutes les données de \(c.macs.first?.type ?? "ce Mac") seront définitivement perdues, puis la dernière version de macOS sera installée.",
-                    "All data on \(c.macs.first?.type ?? "this Mac") will be permanently lost, then the latest version of macOS will be installed."))
+            let nom = c.macs.first.map { " (\($0.nom))" } ?? ""
+            Text(L("Toutes les données du Mac cible\(nom) seront définitivement effacées, puis la dernière version de macOS sera installée.",
+                    "All data on the target Mac\(nom) will be permanently erased, then the latest version of macOS will be installed."))
+        }
+    }
+
+    /// Une ligne d'état du câble : coche verte, recherche en cours (nil), ou manque (gris si `neutre`, orange sinon).
+    func etatLiaison(_ ok: Bool?, oui: String, non: String, neutre: Bool = false) -> some View {
+        HStack(spacing: 6) {
+            switch ok {
+            case true?: Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
+            case false?: Image(systemName: neutre ? "info.circle" : "circle.dashed").foregroundStyle(neutre ? Color.secondary : Color.orange)
+            case nil: ProgressView().controlSize(.mini)
+            }
+            Text(ok == true ? oui : ok == nil ? L("Vérification du câble…", "Checking the cable…") : non)
+                .foregroundStyle(ok == true ? Color.primary : Color.secondary)
+        }
+    }
+
+    /// Même langage visuel que l'écran de choix : en-tête avec le Mac choisi, puis une carte par étape.
+    var ecranEtapes: some View {
+        VStack(alignment: .leading, spacing: 20) {
+            HStack(spacing: 14) {
+                ImageMac(modele: modele).frame(width: 56, height: 44)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(modele.nom).font(.title.bold())
+                    Text(modele.detail).foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button { choisi = false } label: {
+                    Label(L("Choisir un autre modèle", "Choose another model"), systemImage: "chevron.left")
+                }
+                .controlSize(.large)
+                .disabled(occupe)
+            }
+
+            VStack(spacing: 12) {
+            Etape(numero: 1, titre: L(modele.famille == "iMac" ? "Connecte l'iMac" : "Connecte le \(modele.famille)", "Connect the \(modele.famille)"),
+                  fait: c.cibleReliee == true) {
+                HStack(alignment: .center, spacing: 32) {
+                    SchemaPorts(modele: modele)
+                    VStack(alignment: .leading, spacing: 12) {
+                        Text(LocalizedStringKey(L("Branche un câble USB‑C entre son port **DFU** et ce Mac.",
+                                                  "Connect a USB‑C cable between its **DFU** port and this Mac.")))
+                            .fixedSize(horizontal: false, vertical: true)
+                        VStack(alignment: .leading, spacing: 6) {
+                            etatLiaison(c.cibleReliee, oui: L("Câble branché", "Cable connected"),
+                                        non: L("Câble non branché", "Cable not connected"))
+                            etatLiaison(c.macs.isEmpty ? false : true, oui: L("Bon port : le Mac est en DFU", "Right port: the Mac is in DFU"),
+                                        non: L("Le bon port sera confirmé à l'étape 2", "The right port will be confirmed in step 2"),
+                                        neutre: true)
+                        }
+                        .font(.callout)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+
+            Etape(numero: 2, titre: L("Active le mode DFU", "Enable DFU mode"), fait: !c.macs.isEmpty) {
+                HStack(spacing: 10) {
+                    Button(L("Mettre en DFU", "Enter DFU")) { Task { await c.mettreEnDFU() } }
+                        .buttonStyle(.borderedProminent).controlSize(.large)
+                        .disabled(occupe || !c.configurator)
+                    Button(L("DFU manuel…", "Manual DFU…")) { dfuManuel = true }
+                        .controlSize(.large)
+                        .popover(isPresented: $dfuManuel, arrowEdge: .bottom) { DFUManuel(portable: modele.estPortable) }
+                    if let mac = c.macs.first {
+                        Label(L("\(mac.nom) en DFU", "\(mac.nom) in DFU"), systemImage: "checkmark.circle.fill").foregroundStyle(.green)
+                            .padding(.leading, 4)
+                    } else {
+                        Text(L("Aucun Mac en DFU pour l'instant.", "No Mac in DFU yet.")).foregroundStyle(.secondary).padding(.leading, 4)
+                    }
+                }
+            }
+
+            Etape(numero: 3, titre: L("Efface et réinstalle macOS", "Erase and reinstall macOS")) {
+                HStack(spacing: 12) {
+                    Button(L("Effacer et restaurer", "Erase and restore"), role: .destructive) { confirmer = true }
+                        .buttonStyle(.borderedProminent).tint(.red).controlSize(.large)
+                        .disabled(occupe || c.macs.count != 1 || !bonMac)
+                    if c.macs.isEmpty && !occupe {
+                        Text(L("Disponible dès que le Mac est en DFU.", "Available once the Mac is in DFU.")).foregroundStyle(.secondary)
+                    }
+                }
+                if let mac = c.macs.first, !bonMac {
+                    Label(L("Le Mac branché est un \(mac.nom), pas un \(modele.nom). Choisis le bon modèle pour continuer.",
+                            "The connected Mac is a \(mac.nom), not a \(modele.nom). Choose the right model to continue."),
+                          systemImage: "exclamationmark.octagon.fill")
+                        .foregroundStyle(.red)
+                }
+                if let p = c.progression {
+                    VStack(alignment: .leading, spacing: 4) {
+                        ProgressView(value: min(max(p, 0), 1))
+                        Text("\(c.etapeRestauration) — \(Int(p * 100)) %").font(.callout).foregroundStyle(.secondary)
+                    }
+                }
+            }
+            }
+
+            etat
+
+            DisclosureGroup(isExpanded: $journalVisible) { vueJournal.padding(.top, 6) } label: {
+                // Sur macOS seule la flèche est cliquable par défaut : le mot aussi.
+                Button(L("Journal", "Log")) { withAnimation { journalVisible.toggle() } }.buttonStyle(.plain)
+            }
+                .font(.callout)
         }
     }
 
@@ -816,6 +1139,18 @@ struct Fenetre: View {
     var body: some Scene {
         Window("DFU Reset", id: "principale") { Fenetre() }
             .windowResizability(.contentSize)
+            .commands { CommandGroup(replacing: .appInfo) { MenuAPropos() } }
+        // Même contenu que le popover du pied de page, ouvert par « À propos de DFU Reset ».
+        Window(L("À propos de DFU Reset", "About DFU Reset"), id: "apropos") { APropos() }
+            .windowResizability(.contentSize)
+            .windowStyle(.hiddenTitleBar)
+    }
+}
+
+struct MenuAPropos: View {
+    @Environment(\.openWindow) var openWindow
+    var body: some View {
+        Button(L("À propos de DFU Reset", "About DFU Reset")) { openWindow(id: "apropos") }
     }
 }
 
@@ -837,6 +1172,7 @@ func autoTest() {
         | |   |   +-o hpm1@A  <class AppleARMSPMIDevice, id 0x6>
         | |   |   |   | +-o Port-USB-C@2  <class AppleHPMInterfaceType10, id 0x7>
         | |   |   |   |   |   "ConnectionActive" = Yes
+        | |   |   |   |   |   "SOPMfgString" = "Macintosh"
         | |   |   |   |   |   "TransportsActive" = ("CC")
         | |   |   +-o hpm5@8  <class AppleARMSPMIDevice, id 0x8>
         | |   |       | +-o Port-MagSafe 3@1  <class AppleHPMInterfaceType11, id 0x9>
@@ -847,10 +1183,18 @@ func autoTest() {
     precondition(p[1] == PortUSB(nom: "Port-USB-C@1", rid: 0, actif: true, transports: ["CC", "USB3", "USB2"]))
     precondition(p.map(\.rid) == [3, 0, 1, 5])
     // Cas réel du 10/12/2026 : dock sur @1, Mac cible éteint sur @2 (CC seul) → @2 d'abord, MagSafe exclu.
-    precondition(candidatsDFU(p).map(\.rid) == [1, 0])
+    precondition(candidatsDFU(p).map(\.rid) == [1, 0] && p.filter(\.mac).map(\.rid) == [1])
+    // Un Mac identifié passe avant un port au fil CC seul qui n'en est pas un (chargeur).
+    let chargeur = PortUSB(nom: "Port-USB-C@3", rid: 2, actif: true, transports: ["CC"])
+    precondition(candidatsDFU([chargeur, PortUSB(nom: "Port-USB-C@1", rid: 0, actif: true, transports: ["CC", "USB2"], mac: true)]).map(\.rid) == [0, 2])
 
     let liste = #"{"Output":{"0xB2":{"deviceType":"iPhone15,2"},"0xA1":{"deviceType":"Mac15,12"}},"Devices":["0xA1","0xB2"]}"#
     precondition(appareilsCfgutil(liste).filter(\.estMac).map(\.ecid) == ["0xA1"])
+    // Table matériel de macOS (CoreTypes) : cas réel du 10/12/2026, un MacBook Pro 14" M5 choisi comme MacBook Air.
+    precondition(nomMac("Mac17,2") == "MacBook Pro" && nomMac("Mac99,9") == nil)
+    precondition(correspond("Mac17,2", "MacBook Pro 14\"") && correspond("Mac17,2", "MacBook Pro 14\" / 16\""))
+    precondition(!correspond("Mac17,2", "MacBook Air") && !correspond("Mac17,2", "MacBook Pro 13\"") && !correspond("Macmini9,1", "iMac"))
+    precondition(correspond("Mac14,2", "MacBook Air") && correspond("Mac16,10", "Mac mini") && correspond("Mac99,9", "MacBook Air"))
     precondition(appareilsCfgutil(#"{"Command":"list","Output":{},"Devices":[]}"#).isEmpty && appareilsCfgutil("bruit").isEmpty)
     precondition(decoderUnicode(#"\U00c9tape 1 sur 4 : T\U00e9l\U00e9chargement du syst\U00e8me"#) == "Étape 1 sur 4 : Téléchargement du système")
 
