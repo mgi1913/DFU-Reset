@@ -29,7 +29,7 @@ The interface is in French when your Mac is set to French, in English otherwise.
 
 ## Install
 
-1. Download `DFU-Reset-x.y.dmg` from the [latest release](https://github.com/Go0ners/DFU-Reset/releases/latest) and open it.
+1. Download `DFU-Reset-x.y.dmg` from the [latest release](https://github.com/mgi1913/DFU-Reset/releases/latest) and open it.
 2. Drag **DFU Reset.app** onto the Applications shortcut.
 3. The app is not notarized by Apple, so the first launch is blocked: open **System Settings › Privacy & Security** and click **Open Anyway**.
    Or, in Terminal: `xattr -dr com.apple.quarantine "/Applications/DFU Reset.app"`

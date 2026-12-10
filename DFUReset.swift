@@ -15,7 +15,7 @@ var enFrancais = Locale.preferredLanguages.first?.lowercased().hasPrefix("fr") ?
 func L(_ fr: String, _ en: String) -> String { enFrancais ? fr : en }
 let versionApp = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.1"
 // Dépôt public dont la dernière release (tag « v1.0 » ou « 1.0 ») sert à vérifier les mises à jour.
-let depotGitHub = "Go0ners/DFU-Reset"
+let depotGitHub = "mgi1913/DFU-Reset"
 
 /// true si le tag GitHub `distante` (« v » facultatif) est plus récent que `locale` (0.10 > 0.9).
 func plusRecente(_ distante: String, que locale: String) -> Bool {
@@ -23,7 +23,10 @@ func plusRecente(_ distante: String, que locale: String) -> Bool {
     return d.compare(locale, options: .numeric) == .orderedDescending
 }
 
-enum EtatMiseAJour { case verification, aJour, nouvelle(String, URL), erreur(String) }
+/// nouvelle(tag, page de la release, DMG joint à la release s'il y en a un)
+enum EtatMiseAJour { case verification, aJour, nouvelle(String, URL, URL?), erreur(String) }
+/// true pendant une action (DFU, restauration) : la mise à jour quitterait l'app en plein milieu.
+@MainActor var appOccupee = false
 
 func verifierMiseAJour() async -> EtatMiseAJour {
     var req = URLRequest(url: URL(string: "https://api.github.com/repos/\(depotGitHub)/releases/latest")!, timeoutInterval: 10)
@@ -35,10 +38,51 @@ func verifierMiseAJour() async -> EtatMiseAJour {
         guard code == 200, let j = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let tag = j["tag_name"] as? String else { return .erreur(L("Réponse inattendue de GitHub (code \(code)).", "Unexpected response from GitHub (code \(code)).")) }
         let page = (j["html_url"] as? String).flatMap(URL.init(string:)) ?? URL(string: "https://github.com/\(depotGitHub)/releases")!
-        return plusRecente(tag, que: versionApp) ? .nouvelle(tag, page) : .aJour
+        let dmg = (j["assets"] as? [[String: Any]])?.lazy.compactMap { $0["browser_download_url"] as? String }
+            .first { $0.hasSuffix(".dmg") }.flatMap(URL.init(string:))
+        return plusRecente(tag, que: versionApp) ? .nouvelle(tag, page, dmg) : .aJour
     } catch {
         return .erreur(L("Impossible de joindre GitHub : ", "Can't reach GitHub: ") + error.localizedDescription)
     }
+}
+
+/// Télécharge le DMG de la release, remplace l'app là où elle est, puis la relance. Ne revient qu'en cas d'erreur (message).
+@MainActor func installerMiseAJour(_ dmg: URL) async -> String {
+    let app = Bundle.main.bundleURL, fm = FileManager.default
+    let impossible = L("Mise à jour automatique impossible ici : ", "Automatic update not possible here: ")
+    // App lancée depuis le DMG ou « translocalisée » (pas déplacée dans Applications) : son emplacement est en lecture seule.
+    guard !app.path.hasPrefix("/Volumes/"), !app.path.contains("/AppTranslocation/"),
+          fm.isWritableFile(atPath: app.deletingLastPathComponent().path) else {
+        return impossible + L("déplace d'abord l'app dans Applications.", "move the app to Applications first.")
+    }
+    do {
+        // Dossier temporaire sur le même volume que l'app, pour que le remplacement soit un simple renommage.
+        let dossier = try fm.url(for: .itemReplacementDirectory, in: .userDomainMask, appropriateFor: app, create: true)
+        defer { try? fm.removeItem(at: dossier) }
+        let (telecharge, rep) = try await URLSession.shared.download(from: dmg)
+        guard (rep as? HTTPURLResponse)?.statusCode == 200 else { return impossible + L("téléchargement refusé.", "download refused.") }
+        let image = dossier.appendingPathComponent("maj.dmg"), montage = dossier.appendingPathComponent("montage")
+        let nouvelle = dossier.appendingPathComponent(app.lastPathComponent)
+        try fm.moveItem(at: telecharge, to: image)
+        guard await lancer("/usr/bin/hdiutil", ["attach", "-nobrowse", "-readonly", "-noautoopen", "-mountpoint", montage.path, image.path]).0 == 0
+        else { return impossible + L("le DMG ne s'ouvre pas.", "the DMG won't open.") }
+        let copie = await lancer("/usr/bin/ditto", [montage.appendingPathComponent("DFU Reset.app").path, nouvelle.path]).0
+        _ = await lancer("/usr/bin/hdiutil", ["detach", "-force", montage.path])
+        // La nouvelle app doit être entière (signature intacte) et être bien DFU Reset.
+        guard copie == 0, Bundle(url: nouvelle)?.bundleIdentifier == Bundle.main.bundleIdentifier,
+              await lancer("/usr/bin/codesign", ["--verify", "--deep", "--strict", nouvelle.path]).0 == 0
+        else { return impossible + L("l'app téléchargée est invalide.", "the downloaded app is invalid.") }
+        _ = try fm.replaceItemAt(app, withItemAt: nouvelle)
+        // Relance la nouvelle version dès que celle-ci est fermée.
+        let relance = Process()
+        relance.executableURL = URL(fileURLWithPath: "/bin/sh")
+        relance.arguments = ["-c", "while kill -0 \(getpid()) 2>/dev/null; do sleep 0.2; done; open \"$0\"", app.path]
+        try relance.run()
+    } catch {
+        return impossible + error.localizedDescription
+    }
+    NSApp.terminate(nil)
+    return ""
 }
 
 func espaceLibre() -> Int64 {
@@ -294,7 +338,7 @@ func lancer(_ chemin: String, _ args: [String], ligne: @escaping (String) -> Voi
 
 @MainActor final class Controleur: ObservableObject {
     @Published var macs: [Appareil] = []  // Mac en DFU
-    @Published var tache: String?         // étape en cours ; nil = rien en cours
+    @Published var tache: String? { didSet { appOccupee = tache != nil } }  // étape en cours ; nil = rien en cours
     @Published var erreur: String?
     @Published var succes: String?
     @Published var progression: Double?   // 0…1 pendant la restauration
@@ -478,10 +522,8 @@ func lancer(_ chemin: String, _ args: [String], ligne: @escaping (String) -> Voi
                                           ligne: versPrincipal { c, l in c.ligneRestauration(l) })
         ProcessInfo.processInfo.endActivity(activite)
         if code == 0 {
-            fin(true, L("Réinitialisation terminée : le Mac cible redémarre. S'il le demande, connecte-le au Wi-Fi pour l'activer "
-                        + "(et, si le verrouillage d'activation était actif, le compte Apple de son ancien propriétaire), puis suis l'assistant de configuration.",
-                        "Reset complete: the target Mac is restarting. If asked, connect it to Wi-Fi to activate it "
-                        + "(and, if Activation Lock was on, its previous owner's Apple Account), then follow Setup Assistant."))
+            fin(true, L("Réinitialisation terminée : le Mac cible redémarre.",
+                        "Reset complete: the target Mac is restarting."))
         } else {
             fin(false, diagnosticRestauration(sortie))
         }
@@ -515,6 +557,8 @@ struct ImageMac: View {
 
 struct APropos: View {
     @State var maj = EtatMiseAJour.verification
+    @State var installation = false
+    @State var erreurInstallation: String?
 
     var body: some View {
         VStack(spacing: 10) {
@@ -531,10 +575,23 @@ struct APropos: View {
                     HStack(spacing: 6) { ProgressView().controlSize(.small); Text(L("Recherche de mises à jour…", "Checking for updates…")) }
                 case .aJour:
                     Label(L("Tu as la dernière version", "You have the latest version"), systemImage: "checkmark.circle.fill").foregroundStyle(.green)
-                case let .nouvelle(tag, page):
-                    VStack(spacing: 4) {
+                case let .nouvelle(tag, page, dmg):
+                    VStack(spacing: 6) {
                         Label(L("Nouvelle version \(tag) disponible", "New version \(tag) available"), systemImage: "arrow.down.circle.fill").foregroundStyle(.orange)
-                        Link(L("Télécharger", "Download"), destination: page)
+                        if installation {
+                            HStack(spacing: 6) { ProgressView().controlSize(.small); Text(L("Installation…", "Installing…")) }
+                        } else if let dmg, erreurInstallation == nil {
+                            Button(L("Installer et relancer", "Install and relaunch")) {
+                                if appOccupee || apercu {
+                                    erreurInstallation = L("Attends la fin de la restauration en cours.", "Wait for the current restore to finish.")
+                                    return
+                                }
+                                installation = true
+                                Task { erreurInstallation = await installerMiseAJour(dmg); installation = false }
+                            }
+                        }
+                        if let erreurInstallation { Text(erreurInstallation).foregroundStyle(.secondary) }
+                        if dmg == nil || erreurInstallation != nil { Link(L("Télécharger", "Download"), destination: page) }
                     }
                 case let .erreur(message):
                     Text(message).foregroundStyle(.secondary)
@@ -825,6 +882,7 @@ struct Fenetre: View {
     @State var confirmer = false
     @State var choisi = false
     @State var aPropos = false
+    @State var majDispo = false
     @State var dfuManuel = false
     @State var verifsDeroulees = false
     @State var afficherAvertissements = false  // masqués par défaut : le ⚠️ près du titre les révèle
@@ -957,9 +1015,15 @@ struct Fenetre: View {
 
     /// Barre du bas, séparée comme la barre de titre.
     var piedDePage: some View {
-        Button("DFU Reset v\(versionApp)") { aPropos = true }
+        Button { aPropos = true } label: {
+            HStack(spacing: 4) {
+                Text("DFU Reset v\(versionApp)")
+                if majDispo { Image(systemName: "arrow.down.circle.fill").foregroundStyle(.orange) }
+            }
+        }
             .buttonStyle(.link)
-            .help(L("À propos et mises à jour", "About and updates"))
+            .help(majDispo ? L("Mise à jour disponible", "Update available") : L("À propos et mises à jour", "About and updates"))
+            .task { if case .nouvelle = await verifierMiseAJour() { majDispo = true } }
             .onHover { $0 ? NSCursor.pointingHand.push() : NSCursor.pop() }  // .pointerStyle exige macOS 15
             .popover(isPresented: $aPropos, arrowEdge: .top) { APropos() }
         .frame(maxWidth: .infinity)
@@ -1215,6 +1279,7 @@ func autoTest() {
 
     precondition(plusRecente("v0.2", que: "0.1") && plusRecente("V0.10", que: "0.9") && plusRecente("1.0", que: "0.9"))
     precondition(!plusRecente("v0.1", que: "0.1") && !plusRecente("0.1", que: "0.2"))
+    precondition(plusRecente("v1.0.1", que: "1.0") && !plusRecente("v1.0", que: "1.0.1"))
 
     // Lignes réelles du journal du 10/12/2026.
     precondition(ligneLisible("}Étape 4 sur 4 : Installation du système [4/4] 23%") == "Étape 4 sur 4 : Installation du système — 23 %")
