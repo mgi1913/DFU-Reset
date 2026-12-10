@@ -10,8 +10,9 @@ it puts the target Mac into DFU mode automatically, then erases it and reinstall
 ## What it does
 
 1. **Pick the Mac to reset.** A diagram shows which port is its DFU port (from [Apple's DFU port table](https://support.apple.com/120694)), and the app shows when the cable is connected.
-2. **Enter DFU.** One click: the app sends the DFU command over the USB-C cable to the target Mac, even when it is turned off. No key combination needed.
-3. **Erase and restore.** The app checks that the Mac in DFU is the model you picked, then downloads the latest macOS and restores the target Mac with Apple Configurator, with a progress bar.
+2. **Enter DFU.** One click: the app sends the DFU command over the USB-C cable to the target Mac, even when it is turned off. No key combination needed. **Exit DFU** restarts it normally, without erasing anything.
+3. **Erase and restore.** The app checks that the Mac in DFU is the model you picked, then downloads the latest macOS (or uses an `.ipsw` file you choose, as long as Apple still signs that version) and restores the target Mac with Apple Configurator, with a progress bar.
+   Or **revive without erasing**: reinstalls the firmware and recovery system with the latest macOS and keeps the data. Try it first on a Mac that won't start.
 
 Every problem is reported in plain words: no cable detected, target not responding, wrong Mac connected, no internet, not enough disk space, download failure, target lost during the restore…
 
@@ -33,6 +34,8 @@ The interface is in French when your Mac is set to French, in English otherwise.
 2. Drag **DFU Reset.app** onto the Applications shortcut.
 3. The app is not notarized by Apple, so the first launch is blocked: open **System Settings › Privacy & Security** and click **Open Anyway**.
    Or, in Terminal: `xattr -dr com.apple.quarantine "/Applications/DFU Reset.app"`
+
+**Updates** (from 1.0.1): when a new version is out, an orange icon appears next to the version at the bottom of the window. Click it, then **Install and relaunch**.
 
 ## First launch: permissions
 

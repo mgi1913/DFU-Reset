@@ -85,6 +85,27 @@ func verifierMiseAJour() async -> EtatMiseAJour {
     return ""
 }
 
+/// Plus récente « ProductVersion » trouvée dans un catalogue d'IPSW d'Apple (plist décodé), à n'importe quelle profondeur.
+func plusRecenteVersion(_ catalogue: Any) -> String? {
+    var versions: [String] = []
+    func parcourir(_ x: Any) {
+        if let d = x as? [String: Any] {
+            if let v = d["ProductVersion"] as? String { versions.append(v) }
+            d.values.forEach(parcourir)
+        } else if let a = x as? [Any] { a.forEach(parcourir) }
+    }
+    parcourir(catalogue)
+    return versions.max { $0.compare($1, options: .numeric) == .orderedAscending }
+}
+
+/// Dernière version de macOS pour Mac Apple silicon, d'après le catalogue officiel (celui qu'utilise la restauration).
+func derniereVersionMacOS() async -> String? {
+    guard let url = URL(string: "https://mesu.apple.com/assets/macos/com_apple_macOSIPSW/com_apple_macOSIPSW.xml"),
+          let (data, _) = try? await URLSession.shared.data(from: url),
+          let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) else { return nil }
+    return plusRecenteVersion(plist)
+}
+
 func espaceLibre() -> Int64 {
     (try? URL(fileURLWithPath: NSHomeDirectory()).resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
         .volumeAvailableCapacityForImportantUsage) ?? 0
@@ -128,10 +149,10 @@ let modeles: [ModeleMac] = [
     .init(nom: "MacBook Pro 13\"", detail: "M1, M2 · 2020 – 2022", image: "com.apple.macbookpro-13-retina-touchid-space-gray",
           vue: L("Côté gauche", "Left side"), reperes: cote, ports: [.usbc, .usbc], dfu: 0,
           consigne: L("Face au côté gauche : le port USB-C le plus à gauche.", "Facing the left side: the leftmost USB-C port.")),
-    .init(nom: "MacBook Pro 14\"", detail: L("M4, M5, M6 · puce de base", "M4, M5, M6 · base chip"), image: "com.apple.macbookpro-14-late-2023-2-space-black",
+    .init(nom: "MacBook Pro 14\"", detail: "M4, M5, M6", image: "com.apple.macbookpro-14-late-2023-2-space-black",
           vue: L("Côté gauche", "Left side"), reperes: cote, ports: [.magsafe, .usbc, .usbc, .jack], dfu: 2,
           consigne: L("Face au côté gauche : le port USB-C le plus à droite (près de la prise casque).", "Facing the left side: the rightmost USB-C port (near the headphone jack).")),
-    .init(nom: "MacBook Pro 14\" / 16\"", detail: L("Tous les autres modèles", "All other models"), image: "com.apple.macbookpro-16-2021-space-gray",
+    .init(nom: "MacBook Pro 14\" / 16\"", detail: L("M1 à M6 Pro / Max, et M3", "M1 to M6 Pro / Max, and M3"), image: "com.apple.macbookpro-16-2021-space-gray",
           vue: L("Côté gauche", "Left side"), reperes: cote, ports: [.magsafe, .usbc, .usbc, .jack], dfu: 1,
           consigne: L("Face au côté gauche : le port USB-C le plus à gauche (à côté du MagSafe).", "Facing the left side: the leftmost USB-C port (next to MagSafe).")),
     .init(nom: "MacBook Neo", detail: L("Tous les modèles", "All models"), image: "com.apple.macbookneo-citrus",
@@ -437,33 +458,7 @@ func lancer(_ chemin: String, _ args: [String], ligne: @escaping (String) -> Voi
         etape(L("Recherche du Mac cible…", "Looking for the target Mac…"))
         await lireMacs()
         if !macs.isEmpty { return fin(true, L("Le Mac cible est déjà en DFU.", "The target Mac is already in DFU.")) }
-        guard FileManager.default.isExecutableFile(atPath: vdmtool) else {
-            return fin(false, L("macvdmtool est absent de l'app : relance ./build.sh.", "macvdmtool is missing from the app: run ./build.sh again."))
-        }
-        let ports = candidatsDFU(portsUSB(await lancer("/usr/sbin/ioreg", ["-l", "-w0"]).1))
-        guard !ports.isEmpty else {
-            return fin(false, L("Aucun câble détecté : relie le port DFU du Mac cible à ce Mac avec un câble USB-C de données (USB 3 / Thunderbolt), sans hub.",
-                                "No cable detected: connect the target Mac's DFU port to this Mac with a USB-C data cable (USB 3 / Thunderbolt), no hub."))
-        }
-        log(L("Ports branchés : ", "Connected ports: ") + ports.map { "\($0.nom) (\($0.transports.joined(separator: ", ")))" }.joined(separator: ", "))
-        var (code, sortie): (Int32, String) = (0, "")
-        if sansMotDePasse == true {
-            etape(L("Envoi de la commande DFU…", "Sending the DFU command…"))
-            for rid in ports.compactMap(\.rid) {
-                log("  Port RID \(rid)")
-                let r = await lancer("/usr/bin/sudo", ["-n", "MACVDMTOOL_RID=\(rid)", vdmInstalle, "dfu"],
-                                     ligne: versJournalLisible)
-                code = r.0; sortie += r.1
-            }
-        } else {
-            etape(L("Envoi de la commande DFU : saisis ton mot de passe administrateur…", "Sending the DFU command: enter your administrator password…"))
-            let rids = ports.compactMap(\.rid).map(String.init).joined(separator: " ")  // uniquement des chiffres
-            (code, sortie) = await lancer("/usr/bin/osascript", [
-                "-e", "on run argv",
-                "-e", "do shell script \"for r in \" & item 2 of argv & \"; do echo \\\"Port RID $r\\\"; MACVDMTOOL_RID=$r \" & (quoted form of item 1 of argv) & \" dfu; done 2>&1\" with administrator privileges",
-                "-e", "end run", vdmtool, rids,
-            ], ligne: versJournalLisible)
-        }
+        guard let (code, sortie) = await envoyerVDM("dfu") else { return }
         if sortie.contains("-128") { return fin(false, diagnosticDFU(sortie)) }
         // Hôtes M4/M5 : la réponse peut manquer alors que la commande est passée, on juge donc à l'effet.
         etape(L("Attente du Mac cible en DFU (1 min max). Si macOS demande d'autoriser l'accessoire, clique « Autoriser ».",
@@ -474,6 +469,57 @@ func lancer(_ chemin: String, _ args: [String], ligne: @escaping (String) -> Voi
             try? await Task.sleep(for: .seconds(3))
         }
         fin(false, code == 0 ? diagnosticDFU("") : diagnosticDFU(sortie))
+    }
+
+    /// Envoie une commande macvdmtool (« dfu » ou « reboot ») sur chaque port USB-C branché.
+    /// nil = rien n'a été envoyé (fin() a déjà affiché l'erreur).
+    func envoyerVDM(_ commande: String) async -> (Int32, String)? {
+        guard FileManager.default.isExecutableFile(atPath: vdmtool) else {
+            fin(false, L("macvdmtool est absent de l'app : relance ./build.sh.", "macvdmtool is missing from the app: run ./build.sh again."))
+            return nil
+        }
+        let ports = candidatsDFU(portsUSB(await lancer("/usr/sbin/ioreg", ["-l", "-w0"]).1))
+        guard !ports.isEmpty else {
+            fin(false, L("Aucun câble détecté : relie le port DFU du Mac cible à ce Mac avec un câble USB-C de données (USB 3 / Thunderbolt), sans hub.",
+                         "No cable detected: connect the target Mac's DFU port to this Mac with a USB-C data cable (USB 3 / Thunderbolt), no hub."))
+            return nil
+        }
+        log(L("Ports branchés : ", "Connected ports: ") + ports.map { "\($0.nom) (\($0.transports.joined(separator: ", ")))" }.joined(separator: ", "))
+        var (code, sortie): (Int32, String) = (0, "")
+        if sansMotDePasse == true {
+            etape(L("Envoi de la commande au Mac cible…", "Sending the command to the target Mac…"))
+            for rid in ports.compactMap(\.rid) {
+                log("  Port RID \(rid)")
+                let r = await lancer("/usr/bin/sudo", ["-n", "MACVDMTOOL_RID=\(rid)", vdmInstalle, commande],
+                                     ligne: versJournalLisible)
+                code = r.0; sortie += r.1
+            }
+        } else {
+            etape(L("Envoi de la commande au Mac cible : saisis ton mot de passe administrateur…", "Sending the command to the target Mac: enter your administrator password…"))
+            let rids = ports.compactMap(\.rid).map(String.init).joined(separator: " ")  // uniquement des chiffres
+            (code, sortie) = await lancer("/usr/bin/osascript", [
+                "-e", "on run argv",
+                "-e", "do shell script \"for r in \" & item 2 of argv & \"; do echo \\\"Port RID $r\\\"; MACVDMTOOL_RID=$r \" & (quoted form of item 1 of argv) & \" \" & (quoted form of item 3 of argv) & \"; done 2>&1\" with administrator privileges",
+                "-e", "end run", vdmtool, rids, commande,
+            ], ligne: versJournalLisible)
+        }
+        return (code, sortie)
+    }
+
+    /// Fait quitter le DFU au Mac cible (redémarrage normal), sans rien effacer.
+    func redemarrer() async {
+        guard !apercu else { erreur = L("Mode aperçu : actions désactivées.", "Preview mode: actions disabled."); return }
+        erreur = nil; succes = nil
+        guard let (_, sortie) = await envoyerVDM("reboot") else { return }
+        if sortie.contains("-128") { return fin(false, diagnosticDFU(sortie)) }
+        etape(L("Attente du redémarrage du Mac cible…", "Waiting for the target Mac to restart…"))
+        for _ in 0..<10 {
+            await lireMacs()
+            if macs.isEmpty { return fin(true, L("Le Mac cible a quitté le DFU et redémarre.", "The target Mac left DFU and is restarting.")) }
+            try? await Task.sleep(for: .seconds(3))
+        }
+        fin(false, L("Le Mac cible est resté en DFU : maintiens son bouton d'alimentation 10 s pour l'éteindre, puis rallume-le.",
+                     "The target Mac stayed in DFU: hold its power button for 10 s to turn it off, then turn it back on."))
     }
 
     func ligneRestauration(_ l: String) {
@@ -490,40 +536,48 @@ func lancer(_ chemin: String, _ args: [String], ligne: @escaping (String) -> Voi
         versPrincipal { c, l in if let x = ligneLisible(l) { c.log("  " + x) } }
     }
 
-    func effacer(modele nomModele: String) async {
+    /// Efface et restaure (`restore`, avec l'IPSW choisi ou la dernière version), ou répare sans effacer (`revive`, toujours la dernière version).
+    func restaurer(modele nomModele: String, reparer: Bool = false, ipsw: URL? = nil) async {
         guard !apercu else { erreur = L("Mode aperçu : actions désactivées.", "Preview mode: actions disabled."); return }
         erreur = nil; succes = nil
         etape(L("Vérifications : Mac cible, Internet, espace disque…", "Checking: target Mac, internet, disk space…"))
         await lireMacs()
         guard macs.count == 1, let mac = macs.first else {
-            return fin(false, L("Il faut exactement un Mac en DFU pour lancer l'effacement (trouvé : \(macs.count)).", "Exactly one Mac must be in DFU to erase (found: \(macs.count))."))
+            return fin(false, L("Il faut exactement un Mac en DFU (trouvé : \(macs.count)).", "Exactly one Mac must be in DFU (found: \(macs.count))."))
         }
         guard correspond(mac.type, nomModele) else {
-            return fin(false, L("Le Mac en DFU est un \(mac.nom), pas un \(nomModele) : rien n'a été effacé.", "The Mac in DFU is a \(mac.nom), not a \(nomModele): nothing was erased."))
+            return fin(false, L("Le Mac en DFU est un \(mac.nom), pas un \(nomModele) : rien n'a été fait.", "The Mac in DFU is a \(mac.nom), not a \(nomModele): nothing was done."))
         }
+        let ipsw = reparer ? nil : ipsw
         let (net, _) = await lancer("/usr/bin/curl", ["-s", "-o", "/dev/null", "--max-time", "10", "https://updates.cdn-apple.com"])
+        // Même avec un IPSW local, Apple doit signer l'installation en ligne.
         guard net == 0 else {
-            return fin(false, L("Pas d'accès aux serveurs Apple (updates.cdn-apple.com) : vérifie la connexion Internet, sinon macOS ne pourra pas être téléchargé.",
-                                "No access to Apple servers (updates.cdn-apple.com): check the internet connection, otherwise macOS can't be downloaded."))
+            return fin(false, L("Pas d'accès aux serveurs Apple (updates.cdn-apple.com) : vérifie la connexion Internet, sinon macOS ne pourra pas être installé.",
+                                "No access to Apple servers (updates.cdn-apple.com): check the internet connection, otherwise macOS can't be installed."))
         }
         let libre = espaceLibre()
-        guard libre >= 25_000_000_000 else {
+        // shortcut: avec un IPSW local, on suppose qu'il n'y a rien à télécharger ; à revoir si cfgutil manque d'espace dans ce cas.
+        guard ipsw != nil || libre >= 25_000_000_000 else {
             return fin(false, L("Espace disque insuffisant : \(libre / 1_000_000_000) Go libres, il en faut environ 25 pour l'image macOS.",
                                 "Not enough disk space: \(libre / 1_000_000_000) GB free, about 25 GB are needed for the macOS image."))
         }
         enReset = true
         etapeRestauration = L("Préparation…", "Preparing…")
         progression = 0
-        etape(L("Restauration du Mac cible (\(mac.nom)) : 30 à 90 min, ne débranche rien et ne ferme pas ce Mac.", "Restoring the target Mac (\(mac.nom)): 30 to 90 min, don't unplug anything and don't close this Mac."))
+        etape(reparer
+              ? L("Réparation du Mac cible (\(mac.nom)) : jusqu'à 1 h, ne débranche rien et ne ferme pas ce Mac.", "Reviving the target Mac (\(mac.nom)): up to 1 h, don't unplug anything and don't close this Mac.")
+              : L("Restauration du Mac cible (\(mac.nom)) : 30 à 90 min, ne débranche rien et ne ferme pas ce Mac.", "Restoring the target Mac (\(mac.nom)): 30 to 90 min, don't unplug anything and don't close this Mac."))
+        if let ipsw { log(L("Image macOS : ", "macOS image: ") + ipsw.path) }
         // Ni veille ni verrouillage : verrouillé, ce Mac bloque le Mac cible quand il redémarre (« nouvel accessoire », erreur 4042).
         let activite = ProcessInfo.processInfo.beginActivity(
             options: [.idleSystemSleepDisabled, .idleDisplaySleepDisabled, .userInitiated], reason: "Restauration DFU")
-        let (code, sortie) = await lancer(cfgutil, ["-e", mac.ecid, "--progress", "restore"],
+        let (code, sortie) = await lancer(cfgutil, ["-e", mac.ecid, "--progress", reparer ? "revive" : "restore"] + (ipsw.map { ["-I", $0.path] } ?? []),
                                           ligne: versPrincipal { c, l in c.ligneRestauration(l) })
         ProcessInfo.processInfo.endActivity(activite)
         if code == 0 {
-            fin(true, L("Réinitialisation terminée : le Mac cible redémarre.",
-                        "Reset complete: the target Mac is restarting."))
+            fin(true, reparer ? L("Réparation terminée : le Mac cible redémarre, ses données sont intactes.",
+                                  "Revive complete: the target Mac is restarting, its data is intact.")
+                : L("Réinitialisation terminée : le Mac cible redémarre.", "Reset complete: the target Mac is restarting."))
         } else {
             fin(false, diagnosticRestauration(sortie))
         }
@@ -566,7 +620,7 @@ struct APropos: View {
             Text("DFU Reset").font(.title2.bold())
             Text("Version \(versionApp)").foregroundStyle(.secondary)
             Divider()
-            Text(L("Développé par Maxime Giquel", "Developed by Maxime Giquel"))
+            Text(L("Développé par Maxime Giquel et Claude Code", "Developed by Maxime Giquel and Claude Code")).multilineTextAlignment(.center)
             Link("maxime@gnrs.ca", destination: URL(string: "mailto:maxime@gnrs.ca")!)
             Divider()
             Group {
@@ -574,7 +628,7 @@ struct APropos: View {
                 case .verification:
                     HStack(spacing: 6) { ProgressView().controlSize(.small); Text(L("Recherche de mises à jour…", "Checking for updates…")) }
                 case .aJour:
-                    Label(L("Tu as la dernière version", "You have the latest version"), systemImage: "checkmark.circle.fill").foregroundStyle(.green)
+                    Label(L("À jour", "Up to date"), systemImage: "checkmark.circle.fill").foregroundStyle(.green)
                 case let .nouvelle(tag, page, dmg):
                     VStack(spacing: 6) {
                         Label(L("Nouvelle version \(tag) disponible", "New version \(tag) available"), systemImage: "arrow.down.circle.fill").foregroundStyle(.orange)
@@ -739,16 +793,26 @@ struct Verif: Identifiable {
     let id: String
     let ok: Bool?  // nil = vérification en cours
     var avertissement = false  // ⚠️ au lieu de ❌ quand ce n'est pas bloquant
-    let texte: String
+    let icone: String
+    let titre: String
+    let texte: String  // détail sous le titre
     var aide: String? = nil
     var action: (titre: String, faire: () -> Void)? = nil
 }
 
+/// Même mise en forme que les lignes du panneau de choix de macOS (LigneChoix) : icône, titre, détail, état à droite.
 struct LigneVerif: View {
     let v: Verif
 
     var body: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 10) {
+            Image(systemName: v.icone).font(.title3).foregroundStyle(.secondary).frame(width: 24)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(v.titre).fontWeight(.medium)
+                Text(v.texte).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 12)
+            if let a = v.action { Button(a.titre, action: a.faire).controlSize(.small) }
             Group {
                 if let ok = v.ok {
                     Image(systemName: ok ? "checkmark.circle.fill" : v.avertissement ? "exclamationmark.triangle.fill" : "xmark.circle.fill")
@@ -757,10 +821,9 @@ struct LigneVerif: View {
                     ProgressView().controlSize(.mini)
                 }
             }
-            .frame(width: 16)
-            Text(v.texte).font(.callout)
-            if let a = v.action { Button(a.titre, action: a.faire).controlSize(.small) }
+            .frame(width: 18)
         }
+        .padding(.horizontal, 4).padding(.vertical, 4)
         .help(v.aide ?? "")
     }
 }
@@ -794,6 +857,37 @@ struct Etape<Contenu: View>: View {
         .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
         .carte()
+    }
+}
+
+/// Une ligne du panneau de choix de macOS : icône, titre, explication, et coche ou flèche (lien externe) à droite.
+struct LigneChoix: View {
+    let icone: String
+    let titre: String
+    let detail: String
+    var coche = false
+    var externe = false
+    let action: () -> Void
+    @State var survol = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 10) {
+                Image(systemName: icone).font(.title3).foregroundStyle(.secondary).frame(width: 24)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(titre).fontWeight(.medium)
+                    Text(detail).font(.callout).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                }
+                Spacer(minLength: 12)
+                if coche { Image(systemName: "checkmark").fontWeight(.semibold).foregroundStyle(.tint) }
+                if externe { Image(systemName: "arrow.up.right").foregroundStyle(.secondary) }
+            }
+            .padding(.horizontal, 10).padding(.vertical, 7)
+            .background(survol ? Color.primary.opacity(0.07) : .clear, in: RoundedRectangle(cornerRadius: 6))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { survol = $0 }
     }
 }
 
@@ -880,12 +974,26 @@ struct Fenetre: View {
     @AppStorage("modele") var modeleID = modeles[1].id
     @AppStorage("journalVisible") var journalVisible = false
     @State var confirmer = false
+    @State var confirmerReparation = false
+    @State var ipsw: URL?  // nil = dernière version de macOS, téléchargée par Apple Configurator
+    @State var derniereVersion: String?  // « 27.2.1 », lu dans le catalogue d'Apple
+    @State var choixOuvert = false
     @State var choisi = false
     @State var aPropos = false
     @State var majDispo = false
     @State var dfuManuel = false
-    @State var verifsDeroulees = false
-    @State var afficherAvertissements = false  // masqués par défaut : le ⚠️ près du titre les révèle
+    @State var verifsOuvertes = false  // popover du détail des vérifications
+    @State var pointVerifs = UnitPoint.bottom  // où pointe sa flèche : l'endroit cliqué sur la carte
+    @State var tailleCarte = CGSize.zero
+    @State var fermeture = Date.distantPast  // dernière fermeture du popover des vérifications
+
+    /// Ouvre le détail des vérifications, ou le referme au second clic.
+    func basculerVerifs(_ point: UnitPoint) {
+        // Un clic hors du popover le ferme déjà (macOS) avant d'arriver ici : sans ce délai, il le rouvrirait aussitôt.
+        guard Date().timeIntervalSince(fermeture) > 0.3 else { return }
+        pointVerifs = point
+        verifsOuvertes.toggle()
+    }
 
     var modele: ModeleMac { modeles.first { $0.id == modeleID } ?? modeles[1] }
     var occupe: Bool { c.tache != nil }
@@ -905,19 +1013,20 @@ struct Fenetre: View {
     }
 
     var verifs: [Verif] { [
-        Verif(id: "configurator", ok: c.configurator, texte: c.configurator ? L("Apple Configurator installé", "Apple Configurator installed")
-              : L("Apple Configurator manquant : installe-le depuis l'App Store", "Apple Configurator missing: install it from the App Store")),
-        Verif(id: "internet", ok: c.internet, texte: c.internet == false
-              ? L("Pas d'accès aux serveurs Apple : macOS ne pourra pas être téléchargé", "No access to Apple servers: macOS can't be downloaded")
-              : L("Accès aux serveurs Apple", "Access to Apple servers")),
-        Verif(id: "disque", ok: c.disqueLibre >= 25_000_000_000, texte: L("\(c.disqueLibre / 1_000_000_000) Go libres (25 Go nécessaires)", "\(c.disqueLibre / 1_000_000_000) GB free (25 GB needed)")),
-        Verif(id: "motDePasse", ok: c.sansMotDePasse, avertissement: true,
-              texte: c.sansMotDePasse == true ? L("Mode DFU sans mot de passe", "DFU without a password")
-              : L("Mot de passe demandé à chaque passage en DFU", "Password required each time DFU is used"),
+        Verif(id: "configurator", ok: c.configurator, icone: "wrench.and.screwdriver", titre: "Apple Configurator",
+              texte: c.configurator ? L("Installé", "Installed") : L("Manquant : installe-le depuis l'App Store", "Missing: install it from the App Store")),
+        Verif(id: "internet", ok: c.internet, icone: "globe", titre: L("Serveurs Apple", "Apple servers"),
+              texte: c.internet == nil ? L("Vérification…", "Checking…") : c.internet == true ? L("Accessibles", "Reachable")
+              : L("Inaccessibles : macOS ne pourra pas être téléchargé", "Unreachable: macOS can't be downloaded")),
+        Verif(id: "disque", ok: c.disqueLibre >= 25_000_000_000, icone: "internaldrive", titre: L("Espace disque", "Disk space"),
+              texte: L("\(c.disqueLibre / 1_000_000_000) Go libres (25 Go nécessaires)", "\(c.disqueLibre / 1_000_000_000) GB free (25 GB needed)")),
+        Verif(id: "motDePasse", ok: c.sansMotDePasse, avertissement: true, icone: "key", titre: L("Mot de passe administrateur", "Administrator password"),
+              texte: c.sansMotDePasse == true ? L("Plus demandé pour le mode DFU", "No longer needed for DFU mode")
+              : L("Demandé à chaque passage en DFU", "Required each time DFU is used"),
               aide: c.sansMotDePasse == false ? L("Installe macvdmtool dans /usr/local/libexec/dfureset et une règle sudo limitée à cet outil",
                       "Installs macvdmtool in /usr/local/libexec/dfureset and a sudo rule limited to this tool") : nil,
               action: c.sansMotDePasse == false ? (L("Autoriser une fois pour toutes", "Authorize once and for all"), { Task { await c.autoriserUneFois() } }) : nil),
-        Verif(id: "accessoires", ok: false, avertissement: true,
+        Verif(id: "accessoires", ok: false, avertissement: true, icone: "cable.connector", titre: L("Accessoires USB", "USB accessories"),
               texte: L("Mets « Autoriser les accessoires à se connecter » sur « Automatiquement au déverrouillage »",
                        "Set \"Allow accessories to connect\" to \"Automatically When Unlocked\""),
               aide: L("Sinon macOS peut bloquer le Mac cible quand il redémarre pendant la restauration. Ce réglage reste protégé quand ce Mac est verrouillé, et l'app l'empêche de se verrouiller pendant la restauration. macOS ne laisse pas une app vérifier ce réglage.",
@@ -926,16 +1035,9 @@ struct Fenetre: View {
               action: (L("Ouvrir ce réglage", "Open this setting"), {
                   NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Security")!)
               })),
-        Verif(id: "veille", ok: true, texte: L("Veille et verrouillage de ce Mac bloqués pendant la restauration", "This Mac won't sleep or lock during the restore")),
+        Verif(id: "veille", ok: true, icone: "moon.zzz", titre: L("Veille et verrouillage", "Sleep and lock"),
+              texte: L("Bloqués sur ce Mac pendant la restauration", "Blocked on this Mac during the restore")),
     ] }
-
-    /// Lignes de détail sous le résumé. Repliée : seulement les erreurs et (sur demande) les avertissements,
-    /// rien tant qu'une vérification est en cours (le résumé l'indique ; évite un « 0 Go libres » rouge furtif).
-    func visible(_ v: Verif) -> Bool {
-        if verifsDeroulees { return true }
-        if verifs.contains(where: { $0.ok == nil }) || v.ok != false { return false }
-        return !v.avertissement || afficherAvertissements
-    }
 
     func boutonIcone(_ symbole: String, aide: String, couleur: Color = .secondary, texte: String? = nil, action: @escaping () -> Void) -> some View {
         Button(action: action) {
@@ -946,10 +1048,11 @@ struct Fenetre: View {
     }
 
     /// Même mise en forme que les groupes « Portables » / « Mac de bureau » : titre seul, puis une carte
-    /// dont la première ligne résume l'état, avec les actions en icônes à droite.
+    /// dont la première ligne résume l'état, avec les actions en icônes à droite. Le détail s'ouvre dans un popover ;
+    /// seuls les problèmes bloquants restent affichés dans la carte (pas pendant une vérification : évite un « 0 Go libres » rouge furtif).
     var avantDeCommencer: some View {
-        let affichees = verifs.filter(visible)
         let enCours = verifs.contains { $0.ok == nil }
+        let bloquants = enCours ? [] : verifs.filter { $0.ok == false && !$0.avertissement }
         let erreurs = verifs.filter { $0.ok == false && !$0.avertissement }.count
         let avertissements = verifs.filter { $0.ok == false && $0.avertissement }.count
         return VStack(alignment: .leading, spacing: 8) {
@@ -964,27 +1067,36 @@ struct Fenetre: View {
                         Label(L("Tout est prêt", "All set"), systemImage: "checkmark.circle.fill").foregroundStyle(.green)
                     }
                     Spacer()
-                    if avertissements > 0 && !verifsDeroulees {
-                        boutonIcone("exclamationmark.triangle.fill",
-                                    aide: afficherAvertissements ? L("Masquer les avertissements", "Hide warnings")
-                                        : L("Afficher les avertissements", "Show warnings"),
-                                    couleur: .orange, texte: "\(avertissements)") { afficherAvertissements.toggle() }
+                    if avertissements > 0 {
+                        boutonIcone("exclamationmark.triangle.fill", aide: L("Afficher les avertissements", "Show warnings"),
+                                    couleur: .orange, texte: "\(avertissements)") { basculerVerifs(UnitPoint(x: 0.95, y: 0.5)) }
                     }
                     boutonIcone("arrow.clockwise", aide: L("Revérifier", "Check again")) { Task { await c.verifierTout() } }
-                    boutonIcone(verifsDeroulees ? "chevron.up" : "chevron.down",
-                                aide: verifsDeroulees ? L("Réduire", "Collapse") : L("Afficher toutes les vérifications", "Show all checks")) {
-                        verifsDeroulees.toggle()
-                    }
                 }
                 .font(.callout)
-                if !affichees.isEmpty {
+                if !bloquants.isEmpty {
                     Divider()
-                    ForEach(affichees) { LigneVerif(v: $0) }
+                    ForEach(bloquants) { LigneVerif(v: $0) }
                 }
             }
             .padding(10)
             .frame(maxWidth: .infinity, alignment: .leading)
             .carte()
+            .background(GeometryReader { g in
+                Color.clear.onAppear { tailleCarte = g.size }.onChange(of: g.size) { tailleCarte = g.size }
+            })
+            // Un clic n'importe où sur la carte ouvre le détail, la flèche du popover à l'endroit du clic.
+            .contentShape(Rectangle())
+            .onTapGesture { p in
+                basculerVerifs(UnitPoint(x: p.x / max(tailleCarte.width, 1), y: p.y / max(tailleCarte.height, 1)))
+            }
+            .onChange(of: verifsOuvertes) { if !verifsOuvertes { fermeture = Date() } }
+            .help(L("Afficher toutes les vérifications", "Show all checks"))
+            .popover(isPresented: $verifsOuvertes, attachmentAnchor: .point(pointVerifs), arrowEdge: .bottom) {
+                VStack(alignment: .leading, spacing: 2) { ForEach(verifs) { LigneVerif(v: $0) } }
+                    .padding(10)
+                    .frame(width: 560)
+            }
         }
     }
 
@@ -1053,12 +1165,23 @@ struct Fenetre: View {
             }
         }
         .alert(L("Effacer complètement le Mac cible ?", "Completely erase the target Mac?"), isPresented: $confirmer) {
-            Button(L("Effacer et restaurer", "Erase and restore"), role: .destructive) { Task { await c.effacer(modele: modele.nom) } }
+            Button(L("Effacer et restaurer", "Erase and restore"), role: .destructive) { Task { await c.restaurer(modele: modele.nom, ipsw: ipsw) } }
             Button(L("Annuler", "Cancel"), role: .cancel) {}
         } message: {
             let nom = c.macs.first.map { " (\($0.nom))" } ?? ""
-            Text(L("Toutes les données du Mac cible\(nom) seront définitivement effacées, puis la dernière version de macOS sera installée.",
-                    "All data on the target Mac\(nom) will be permanently erased, then the latest version of macOS will be installed."))
+            let version = ipsw.map { L("macOS sera installé depuis \($0.lastPathComponent)", "macOS will be installed from \($0.lastPathComponent)") }
+                ?? L("la dernière version de macOS sera installée", "the latest version of macOS will be installed")
+            Text(L("Toutes les données du Mac cible\(nom) seront définitivement effacées, puis \(version).",
+                   "All data on the target Mac\(nom) will be permanently erased, then \(version)."))
+        }
+        .alert(L("Réparer le Mac cible ?", "Revive the target Mac?"), isPresented: $confirmerReparation) {
+            Button(L("Réparer", "Revive")) { Task { await c.restaurer(modele: modele.nom, reparer: true) } }
+            Button(L("Annuler", "Cancel"), role: .cancel) {}
+        } message: {
+            Text(L("Le micrologiciel et le système de secours du Mac cible seront réinstallés avec la dernière version de macOS, sans effacer ses données. "
+                   + "S'il ne démarre toujours pas ensuite, il faudra l'effacer et le restaurer.",
+                   "The target Mac's firmware and recovery system will be reinstalled with the latest version of macOS, without erasing its data. "
+                   + "If it still doesn't start afterwards, it will need to be erased and restored."))
         }
     }
 
@@ -1118,11 +1241,16 @@ struct Fenetre: View {
                 HStack(spacing: 10) {
                     Button(L("Mettre en DFU", "Enter DFU")) { Task { await c.mettreEnDFU() } }
                         .buttonStyle(.borderedProminent).controlSize(.large)
-                        .disabled(occupe || !c.configurator)
+                        .disabled(occupe || !c.configurator || !c.macs.isEmpty)
                     Button(L("DFU manuel…", "Manual DFU…")) { dfuManuel = true }
                         .controlSize(.large)
+                        .disabled(!c.macs.isEmpty)
                         .popover(isPresented: $dfuManuel, arrowEdge: .bottom) { DFUManuel(portable: modele.estPortable) }
                     if let mac = c.macs.first {
+                        Button(L("Quitter le DFU", "Exit DFU")) { Task { await c.redemarrer() } }
+                            .buttonStyle(.borderedProminent).tint(.orange).controlSize(.large)
+                            .disabled(occupe)
+                            .help(L("Redémarre le Mac cible normalement, sans rien effacer.", "Restarts the target Mac normally, without erasing anything."))
                         Label(L("\(mac.nom) en DFU", "\(mac.nom) in DFU"), systemImage: "checkmark.circle.fill").foregroundStyle(.green)
                             .padding(.leading, 4)
                     } else {
@@ -1131,7 +1259,8 @@ struct Fenetre: View {
                 }
             }
 
-            Etape(numero: 3, titre: L("Efface et réinstalle macOS", "Erase and reinstall macOS")) {
+            Etape(numero: 3, titre: L("Restaure ou répare le Mac", "Restore or revive the Mac")) {
+                choixMacOS
                 HStack(spacing: 12) {
                     Button(L("Effacer et restaurer", "Erase and restore"), role: .destructive) { confirmer = true }
                         .buttonStyle(.borderedProminent).tint(.red).controlSize(.large)
@@ -1139,6 +1268,12 @@ struct Fenetre: View {
                     if c.macs.isEmpty && !occupe {
                         Text(L("Disponible dès que le Mac est en DFU.", "Available once the Mac is in DFU.")).foregroundStyle(.secondary)
                     }
+                    Spacer()
+                    Button(L("Réparer sans effacer", "Revive without erasing")) { confirmerReparation = true }
+                        .controlSize(.large)
+                        .disabled(occupe || c.macs.count != 1 || !bonMac)
+                        .help(L("Réinstalle le micrologiciel et le système de secours, données conservées (toujours la dernière version de macOS). À essayer d'abord sur un Mac qui ne démarre plus.",
+                                "Reinstalls the firmware and recovery system, keeping the data (always the latest version of macOS). Try this first on a Mac that won't start."))
                 }
                 if let mac = c.macs.first, !bonMac {
                     Label(L("Le Mac branché est un \(mac.nom), pas un \(modele.nom). Choisis le bon modèle pour continuer.",
@@ -1163,6 +1298,59 @@ struct Fenetre: View {
             }
                 .font(.callout)
         }
+    }
+
+    /// Version de macOS que « Effacer et restaurer » installera : la dernière (numéro lu chez Apple) ou un fichier IPSW.
+    var choixMacOS: some View {
+        let versionIPSW = ipsw.flatMap { $0.lastPathComponent.firstMatch(of: #/_(\d+(?:\.\d+)+)_/#) }.map { String($0.1) }
+        return HStack(spacing: 12) {
+            Image(systemName: "apple.logo").font(.title2).foregroundStyle(.secondary).frame(width: 28)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("macOS " + (ipsw == nil ? (derniereVersion ?? "") : (versionIPSW ?? ""))).fontWeight(.semibold)
+                Text(ipsw?.lastPathComponent ?? L("Dernière version, téléchargée chez Apple", "Latest version, downloaded from Apple"))
+                    .font(.callout).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+            }
+            Spacer()
+            Button { choixOuvert = true } label: {
+                HStack(spacing: 4) { Text(L("Autre version", "Other version")); Image(systemName: "chevron.down").font(.caption2.weight(.semibold)) }
+            }
+            .help(L("« Réparer sans effacer » installe toujours la dernière version.", "\"Revive without erasing\" always installs the latest version."))
+            .popover(isPresented: $choixOuvert, arrowEdge: .bottom) {
+                VStack(alignment: .leading, spacing: 2) {
+                    LigneChoix(icone: "apple.logo", titre: L("Dernière version", "Latest version"),
+                               detail: (derniereVersion.map { "macOS \($0), " } ?? "") + L("téléchargée chez Apple", "downloaded from Apple"),
+                               coche: ipsw == nil) { ipsw = nil; choixOuvert = false }
+                    LigneChoix(icone: "doc", titre: L("Fichier IPSW…", "IPSW file…"),
+                               detail: ipsw?.lastPathComponent ?? L("Une version précise, déjà téléchargée", "A specific version, already downloaded"),
+                               coche: ipsw != nil) {
+                        choixOuvert = false
+                        DispatchQueue.main.async { choisirIPSW() }  // après la fermeture du panneau
+                    }
+                    Divider().padding(.vertical, 4)
+                    // ipsw.me (non officiel) liste les fichiers hébergés par Apple et indique ceux qu'Apple signe encore.
+                    LigneChoix(icone: "arrow.down.circle", titre: L("Télécharger un IPSW", "Download an IPSW"),
+                               detail: L("Versions signées, sur ipsw.me", "Signed versions, on ipsw.me"), externe: true) {
+                        NSWorkspace.shared.open(URL(string: "https://ipsw.me/"
+                            + (c.macs.first.flatMap { $0.type.wholeMatch(of: #/Mac\d+,\d+/#) != nil ? "\($0.type)/" : nil } ?? "product/Mac/"))!)
+                        choixOuvert = false
+                    }
+                }
+                .padding(6)
+                .frame(width: 340)
+            }
+        }
+        .padding(10)
+        .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 8))
+        .disabled(occupe)
+        .task { derniereVersion = await derniereVersionMacOS() }
+    }
+
+    /// Image macOS (.ipsw) à installer à la place de la dernière version. Seules les versions encore signées par Apple s'installent.
+    func choisirIPSW() {
+        let p = NSOpenPanel()
+        p.allowedContentTypes = [UTType(filenameExtension: "ipsw") ?? .data]
+        p.message = L("Choisis une image macOS (.ipsw) compatible avec ce Mac cible.", "Choose a macOS image (.ipsw) compatible with this target Mac.")
+        if p.runModal() == .OK { ipsw = p.url }
     }
 
     @ViewBuilder var etat: some View {
@@ -1296,5 +1484,9 @@ func autoTest() {
     if !absentes.isEmpty { print("Images absentes sur ce macOS (icône simple à la place) : \(absentes)") }
     enFrancais = false
     precondition(diagnosticDFU("User canceled. (-128)").contains("password") && diagnosticRestauration(reel).contains("4042"))
+    // Catalogue d'IPSW : la version la plus récente gagne, comparaison numérique (27.10 > 27.9).
+    let catalogue: [String: Any] = ["V": ["Mac14,2": ["a": ["Restore": ["ProductVersion": "27.9"]], "b": ["Restore": ["ProductVersion": "27.10"]]],
+                                          "Unknown": [["ProductVersion": "26.4"]]]]
+    precondition(plusRecenteVersion(catalogue) == "27.10" && plusRecenteVersion([:] as [String: Any]) == nil)
     print("selftest OK")
 }
