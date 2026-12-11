@@ -708,7 +708,8 @@ struct APropos: View {
             Text("Version \(versionApp)").foregroundStyle(.secondary)
             Divider()
             Text(L("Développé par Maxime Giquel", "Developed by Maxime Giquel")).multilineTextAlignment(.center)
-            Link("maxime@gnrs.ca", destination: URL(string: "mailto:maxime@gnrs.ca")!)
+            Link("dfu-reset@gnrs.ca", destination: URL(string: "mailto:dfu-reset@gnrs.ca")!)
+            Link("github.com/\(depotGitHub)", destination: URL(string: "https://github.com/\(depotGitHub)")!)
             Divider()
             Group {
                 switch maj {
