@@ -716,7 +716,10 @@ struct APropos: View {
                 case .verification:
                     HStack(spacing: 6) { ProgressView().controlSize(.small); Text(L("Recherche de mises à jour…", "Checking for updates…")) }
                 case .aJour:
-                    Label(L("À jour", "Up to date"), systemImage: "checkmark.circle.fill").foregroundStyle(.green)
+                    HStack(spacing: 8) {
+                        Label(L("À jour", "Up to date"), systemImage: "checkmark.circle.fill").foregroundStyle(.green)
+                        boutonVerifier
+                    }
                 case let .nouvelle(tag, page, dmg):
                     VStack(spacing: 6) {
                         Label(L("Nouvelle version \(tag) disponible", "New version \(tag) available"), systemImage: "arrow.down.circle.fill").foregroundStyle(.orange)
@@ -736,7 +739,7 @@ struct APropos: View {
                         if dmg == nil || erreurInstallation != nil { Link(L("Télécharger", "Download"), destination: page) }
                     }
                 case let .erreur(message):
-                    Text(message).foregroundStyle(.secondary)
+                    VStack(spacing: 6) { Text(message).foregroundStyle(.secondary); boutonVerifier }
                 }
             }
             .font(.callout).multilineTextAlignment(.center)
@@ -744,6 +747,14 @@ struct APropos: View {
         .padding(20)
         .frame(width: 290)
         .task { maj = await verifierMiseAJour() }
+    }
+
+    var boutonVerifier: some View {
+        Button {
+            Task { maj = .verification; maj = await verifierMiseAJour() }
+        } label: { Image(systemName: "arrow.clockwise") }
+            .buttonStyle(.borderless)
+            .help(L("Rechercher les mises à jour", "Check for updates"))
     }
 }
 
