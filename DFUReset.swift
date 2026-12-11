@@ -166,6 +166,7 @@ struct ModeleMac: Identifiable {
     let ports: [Connecteur] // de gauche à droite, tels que vus
     let dfu: Int            // index du port DFU dans `ports`
     let consigne: String
+    let recent: String      // Mac le plus récent du groupe : ses versions de macOS s'installent sur tous les autres
 
     var id: String { nom + " " + detail }
     var estPortable: Bool { nom.hasPrefix("MacBook") }
@@ -181,43 +182,43 @@ private let cote = (L("← arrière", "← back"), L("avant →", "front →")),
 let modeles: [ModeleMac] = [
     .init(nom: "MacBook Air", detail: "M1 · 2020", image: "com.apple.macbookair-2018-space-gray",
           vue: L("Côté gauche", "Left side"), reperes: cote, ports: [.usbc, .usbc], dfu: 0,
-          consigne: L("Face au côté gauche : le port USB-C le plus à gauche.", "Facing the left side: the leftmost USB-C port.")),
+          consigne: L("Face au côté gauche : le port USB-C le plus à gauche.", "Facing the left side: the leftmost USB-C port."), recent: "MacBookAir10,1"),
     .init(nom: "MacBook Air", detail: "M2, M3 · 2022 – 2024", image: "com.apple.macbookair-13-2022-midnight",
           vue: L("Côté gauche", "Left side"), reperes: cote, ports: [.magsafe, .usbc, .usbc], dfu: 1,
-          consigne: L("Face au côté gauche : le port USB-C le plus à gauche (à côté du MagSafe).", "Facing the left side: the leftmost USB-C port (next to MagSafe).")),
+          consigne: L("Face au côté gauche : le port USB-C le plus à gauche (à côté du MagSafe).", "Facing the left side: the leftmost USB-C port (next to MagSafe)."), recent: "Mac15,13"),
     .init(nom: "MacBook Air", detail: L("M4 et après · 2025 et après", "M4 and later · 2025 and later"), image: "com.apple.macbookair-13-2025-sky-blue",
           vue: L("Côté gauche", "Left side"), reperes: cote, ports: [.magsafe, .usbc, .usbc], dfu: 2,
-          consigne: L("Face au côté gauche : le port USB-C le plus à droite.", "Facing the left side: the rightmost USB-C port.")),
+          consigne: L("Face au côté gauche : le port USB-C le plus à droite.", "Facing the left side: the rightmost USB-C port."), recent: "Mac17,4"),
     .init(nom: "MacBook Pro 13\"", detail: "M1, M2 · 2020 – 2022", image: "com.apple.macbookpro-13-retina-touchid-space-gray",
           vue: L("Côté gauche", "Left side"), reperes: cote, ports: [.usbc, .usbc], dfu: 0,
-          consigne: L("Face au côté gauche : le port USB-C le plus à gauche.", "Facing the left side: the leftmost USB-C port.")),
+          consigne: L("Face au côté gauche : le port USB-C le plus à gauche.", "Facing the left side: the leftmost USB-C port."), recent: "Mac14,7"),
     .init(nom: "MacBook Pro 14\"", detail: "M4, M5, M6", image: "com.apple.macbookpro-14-late-2023-2-space-black",
           vue: L("Côté gauche", "Left side"), reperes: cote, ports: [.magsafe, .usbc, .usbc, .jack], dfu: 2,
-          consigne: L("Face au côté gauche : le port USB-C le plus à droite (près de la prise casque).", "Facing the left side: the rightmost USB-C port (near the headphone jack).")),
+          consigne: L("Face au côté gauche : le port USB-C le plus à droite (près de la prise casque).", "Facing the left side: the rightmost USB-C port (near the headphone jack)."), recent: "Mac17,2"),
     .init(nom: "MacBook Pro 14\" / 16\"", detail: L("M1 à M6 Pro / Max, et M3", "M1 to M6 Pro / Max, and M3"), image: "com.apple.macbookpro-16-2021-space-gray",
           vue: L("Côté gauche", "Left side"), reperes: cote, ports: [.magsafe, .usbc, .usbc, .jack], dfu: 1,
-          consigne: L("Face au côté gauche : le port USB-C le plus à gauche (à côté du MagSafe).", "Facing the left side: the leftmost USB-C port (next to MagSafe).")),
+          consigne: L("Face au côté gauche : le port USB-C le plus à gauche (à côté du MagSafe).", "Facing the left side: the leftmost USB-C port (next to MagSafe)."), recent: "Mac17,9"),
     .init(nom: "MacBook Neo", detail: L("Tous les modèles", "All models"), image: "com.apple.macbookneo-citrus",
           vue: L("Côté gauche", "Left side"), reperes: cote, ports: [.usbc, .usbc], dfu: 0,
-          consigne: L("Face au côté gauche : le port USB-C le plus à gauche.", "Facing the left side: the leftmost USB-C port.")),
+          consigne: L("Face au côté gauche : le port USB-C le plus à gauche.", "Facing the left side: the leftmost USB-C port."), recent: "Mac17,5"),
     .init(nom: "iMac", detail: L("Apple silicon · tous", "Apple silicon · all"), image: "com.apple.imac-2024-blue",
           vue: L("Dos", "Back"), reperes: dos, ports: [.usbc, .usbc, .usbc, .usbc], dfu: 3,
-          consigne: L("Face au dos : le port USB-C le plus à droite.", "Facing the back: the rightmost USB-C port.")),
+          consigne: L("Face au dos : le port USB-C le plus à droite.", "Facing the back: the rightmost USB-C port."), recent: "Mac16,3"),
     .init(nom: "Mac mini", detail: "M1, M2 · 2020 – 2023", image: "com.apple.macmini-2020",
           vue: L("Dos", "Back"), reperes: dos, ports: [.usbc, .usbc], dfu: 0,
-          consigne: L("Face au dos : le port USB-C le plus à gauche.", "Facing the back: the leftmost USB-C port.")),
+          consigne: L("Face au dos : le port USB-C le plus à gauche.", "Facing the back: the leftmost USB-C port."), recent: "Mac14,12"),
     .init(nom: "Mac mini", detail: L("M4 et après · 2024 et après", "M4 and later · 2024 and later"), image: "com.apple.macmini-2024",
           vue: L("Dos", "Back"), reperes: dos, ports: [.usbc, .usbc, .usbc], dfu: 1,
-          consigne: L("Face au dos : le port USB-C du milieu.", "Facing the back: the middle USB-C port.")),
+          consigne: L("Face au dos : le port USB-C du milieu.", "Facing the back: the middle USB-C port."), recent: "Mac18,5"),
     .init(nom: "Mac Studio", detail: L("Tous les modèles", "All models"), image: "com.apple.macstudio",
           vue: L("Dos", "Back"), reperes: dos, ports: [.usbc, .usbc, .usbc, .usbc], dfu: 3,
-          consigne: L("Face au dos : le port USB-C le plus à droite.", "Facing the back: the rightmost USB-C port.")),
+          consigne: L("Face au dos : le port USB-C le plus à droite.", "Facing the back: the rightmost USB-C port."), recent: "Mac17,15"),
     .init(nom: "Mac Pro", detail: L("Tour", "Tower"), image: "com.apple.macpro-2019",
           vue: L("Dessus", "Top"), reperes: ("", ""), ports: [.bouton, .usbc, .usbc], dfu: 2,
-          consigne: L("Sur le dessus : le port USB-C le plus loin du bouton d'alimentation.", "On top: the USB-C port farthest from the power button.")),
+          consigne: L("Sur le dessus : le port USB-C le plus loin du bouton d'alimentation.", "On top: the USB-C port farthest from the power button."), recent: "Mac14,8"),
     .init(nom: "Mac Pro", detail: "Rack", image: "com.apple.macpro-2019-rackmount",
           vue: L("Face avant", "Front"), reperes: ("", ""), ports: [.bouton, .usbc, .usbc], dfu: 1,
-          consigne: L("Face avant : le port USB-C le plus proche du bouton d'alimentation.", "On the front: the USB-C port closest to the power button.")),
+          consigne: L("Face avant : le port USB-C le plus proche du bouton d'alimentation.", "On the front: the USB-C port closest to the power button."), recent: "Mac14,8"),
 ]
 
 // MARK: - Logique pure (testée par --selftest)
@@ -283,7 +284,8 @@ func nomMac(_ identifiant: String) -> String? { typeMac(identifiant)?.localizedD
 /// Identifiant inconnu de ce macOS (Mac plus récent) : on ne peut pas vérifier, on ne bloque pas.
 func correspond(_ identifiant: String, _ nomModele: String) -> Bool {
     guard let t = typeMac(identifiant), let famille = t.localizedDescription else { return true }
-    guard nomModele.hasPrefix(famille) else { return false }
+    // Casse ignorée : macOS nomme les Mac mini récents (M5 Pro, M6) « Mac Mini ».
+    guard nomModele.lowercased().hasPrefix(famille.lowercased()) else { return false }
     let tailles = nomModele.matches(of: #/(\d\d)"/#).map { String($0.1) }
     guard let taille = t.identifier.firstMatch(of: #/-(\d\d)-/#)?.1, !tailles.isEmpty else { return true }
     return tailles.contains(String(taille))
@@ -1435,10 +1437,10 @@ struct Fenetre: View {
         .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 8))
         .disabled(occupe)
         .task { derniereVersion = await derniereVersionMacOS() }
-        .task(id: c.macs.first?.type) {
+        .task(id: c.macs.first?.type ?? modele.recent) {
             versions = nil; versionsEchec = false
-            // Sans Mac en DFU : liste d'un Mac M1, qui accepte toutes les versions (macOS 11 et suivants).
-            if let v = await versionsSignees(c.macs.first?.type ?? "MacBookAir10,1") { versions = v } else { versionsEchec = true }
+            // Sans Mac en DFU : versions du Mac le plus récent du modèle choisi, installables sur tous ceux du groupe.
+            if let v = await versionsSignees(c.macs.first?.type ?? modele.recent) { versions = v } else { versionsEchec = true }
         }
     }
 
@@ -1574,6 +1576,8 @@ func autoTest() {
     precondition(correspond("Mac17,2", "MacBook Pro 14\"") && correspond("Mac17,2", "MacBook Pro 14\" / 16\""))
     precondition(!correspond("Mac17,2", "MacBook Air") && !correspond("Mac17,2", "MacBook Pro 13\"") && !correspond("Macmini9,1", "iMac"))
     precondition(correspond("Mac14,2", "MacBook Air") && correspond("Mac16,10", "Mac mini") && correspond("Mac99,9", "MacBook Air"))
+    // Nom réel « Mac Mini » (macOS 27) ; un macOS plus ancien ne connaît pas Mac18,5.
+    if nomMac("Mac18,5") != nil { precondition(correspond("Mac18,5", "Mac mini") && !correspond("Mac18,5", "Mac Studio")) }
     precondition(appareilsCfgutil(#"{"Command":"list","Output":{},"Devices":[]}"#).isEmpty && appareilsCfgutil("bruit").isEmpty)
     precondition(decoderUnicode(#"\U00c9tape 1 sur 4 : T\U00e9l\U00e9chargement du syst\U00e8me"#) == "Étape 1 sur 4 : Téléchargement du système")
 
@@ -1607,6 +1611,7 @@ func autoTest() {
 
     precondition(Set(modeles.map(\.id)).count == modeles.count, "identifiants de modèles en double")
     for m in modeles { precondition(m.ports.indices.contains(m.dfu) && m.ports[m.dfu] == .usbc, m.id) }
+    for m in modeles { precondition(m.recent.wholeMatch(of: #/[A-Za-z]+\d+,\d+/#) != nil && correspond(m.recent, m.nom), m.id) }
     let absentes = modeles.filter { imagesSysteme[$0.image] == nil }.map(\.id)
     if !absentes.isEmpty { print("Images absentes sur ce macOS (icône simple à la place) : \(absentes)") }
     enFrancais = false

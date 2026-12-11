@@ -8,7 +8,7 @@ if pgrep -x DFUReset >/dev/null; then
   exit 1
 fi
 
-VERSION=1.2
+VERSION=1.2.1
 MACVDM_COMMIT=b22ae51eb43a0e1daa21d41616ac899f28e7bf8a
 # Sans ça, le binaire exige la version de macOS de la machine qui compile.
 export MACOSX_DEPLOYMENT_TARGET=14.0
