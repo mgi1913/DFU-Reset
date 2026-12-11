@@ -106,6 +106,48 @@ func derniereVersionMacOS() async -> String? {
     return plusRecenteVersion(plist)
 }
 
+/// Version dans le nom d'un IPSW d'Apple (« UniversalMac_27.2.1_26B131_Restore.ipsw » → 27.2.1).
+func versionIPSW(_ nom: String) -> String? { nom.firstMatch(of: #/_(\d+(?:\.\d+)+)_/#).map { String($0.1) } }
+func majeure(_ version: String) -> Substring { version.split(separator: ".").first ?? "" }
+
+let dossierTelechargements = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask)[0]
+func tailleFichier(_ u: URL) -> Int64 { (try? FileManager.default.attributesOfItem(atPath: u.path)[.size] as? NSNumber)?.int64Value ?? 0 }
+
+struct VersionIPSW: Identifiable {
+    let version: String
+    let build: String
+    let url: URL
+    let taille: Int64
+    var id: String { build }
+    var fichier: URL { dossierTelechargements.appendingPathComponent(url.lastPathComponent) }
+}
+
+/// Réponse d'api.ipsw.me : la dernière version signée de chaque version majeure de macOS, la plus récente d'abord.
+/// ipsw.me n'est pas officiel : seuls les fichiers .ipsw hébergés par Apple sont gardés.
+func versionsParMajeure(_ data: Data) -> [VersionIPSW]? {
+    guard let j = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+          let liste = j["firmwares"] as? [[String: Any]] else { return nil }
+    let signees: [VersionIPSW] = liste.compactMap { f in
+        guard f["signed"] as? Bool == true, let v = f["version"] as? String, let b = f["buildid"] as? String,
+              let u = (f["url"] as? String).flatMap(URL.init(string:)), u.scheme == "https",
+              u.host.map({ $0.hasSuffix(".apple.com") || $0.hasSuffix(".cdn-apple.com") }) == true, u.pathExtension == "ipsw",
+              let t = (f["filesize"] as? NSNumber)?.int64Value else { return nil }
+        return VersionIPSW(version: v, build: b, url: u, taille: t)
+    }.sorted { $0.version.compare($1.version, options: .numeric) == .orderedDescending }
+    var majeures = Set<Substring>()
+    return signees.filter { majeures.insert(majeure($0.version)).inserted }
+}
+
+/// Versions signées pour un identifiant matériel (« Mac16,1 », « MacBookAir10,1 ») ; nil = ipsw.me injoignable.
+/// L'IPSW est le même pour tous les Mac Apple silicon, mais chaque puce a sa version minimale (M4 : macOS 15, M5 : 26).
+func versionsSignees(_ identifiant: String) async -> [VersionIPSW]? {
+    guard identifiant.wholeMatch(of: #/[A-Za-z]+\d+,\d+/#) != nil,
+          let url = URL(string: "https://api.ipsw.me/v4/device/\(identifiant)?type=ipsw"),
+          let (data, rep) = try? await URLSession.shared.data(from: url),
+          (rep as? HTTPURLResponse)?.statusCode == 200 else { return nil }
+    return versionsParMajeure(data)
+}
+
 func espaceLibre() -> Int64 {
     (try? URL(fileURLWithPath: NSHomeDirectory()).resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
         .volumeAvailableCapacityForImportantUsage) ?? 0
@@ -329,9 +371,11 @@ func derniereLigne(_ s: String) -> String {
 }
 
 /// Lance une commande ; chaque ligne (stdout + stderr) part à `ligne`. Renvoie le code de sortie et toute la sortie.
+/// Annuler la tâche appelante arrête la commande.
 func lancer(_ chemin: String, _ args: [String], ligne: @escaping (String) -> Void = { _ in }) async -> (Int32, String) {
-    await Task.detached {
-        let p = Process(), tuyau = Pipe()
+    let p = Process()
+    return await withTaskCancellationHandler { await Task.detached {
+        let tuyau = Pipe()
         p.executableURL = URL(fileURLWithPath: chemin)
         p.arguments = args
         p.standardOutput = tuyau
@@ -352,7 +396,7 @@ func lancer(_ chemin: String, _ args: [String], ligne: @escaping (String) -> Voi
         vider(tampon[...])
         p.waitUntilExit()
         return (p.terminationStatus, tout)
-    }.value
+    }.value } onCancel: { if p.isRunning { p.terminate() } }
 }
 
 // MARK: - Actions
@@ -581,6 +625,47 @@ func lancer(_ chemin: String, _ args: [String], ligne: @escaping (String) -> Voi
         } else {
             fin(false, diagnosticRestauration(sortie))
         }
+    }
+
+    /// Télécharge l'IPSW dans Téléchargements, en reprenant un téléchargement interrompu. nil = annulé ou échec (déjà affiché).
+    func telecharger(_ v: VersionIPSW) async -> URL? {
+        guard !apercu else { erreur = L("Mode aperçu : actions désactivées.", "Preview mode: actions disabled."); return nil }
+        erreur = nil; succes = nil
+        let dest = v.fichier
+        if tailleFichier(dest) == v.taille {
+            log(L("macOS \(v.version) déjà téléchargé : ", "macOS \(v.version) already downloaded: ") + dest.path)
+            return dest
+        }
+        guard espaceLibre() + tailleFichier(dest) > v.taille + 2_000_000_000 else {
+            fin(false, L("Espace disque insuffisant pour macOS \(v.version) (\(v.taille / 1_000_000_000) Go).",
+                         "Not enough disk space for macOS \(v.version) (\(v.taille / 1_000_000_000) GB)."))
+            return nil
+        }
+        etape(L("Téléchargement de macOS \(v.version) (\(v.taille / 1_000_000_000) Go) dans Téléchargements…",
+                "Downloading macOS \(v.version) (\(v.taille / 1_000_000_000) GB) to Downloads…"))
+        etapeRestauration = L("Téléchargement de macOS \(v.version)", "Downloading macOS \(v.version)")
+        progression = 0
+        // La taille du fichier sur le disque donne la progression, même quand curl reprend un téléchargement.
+        let suivi = Task {
+            while !Task.isCancelled {
+                progression = Double(tailleFichier(dest)) / Double(v.taille)
+                try? await Task.sleep(for: .seconds(1))
+            }
+        }
+        let (code, sortie) = await lancer("/usr/bin/curl", ["-fsSL", "-C", "-", "-o", dest.path, v.url.absoluteString])
+        suivi.cancel()
+        if Task.isCancelled {
+            tache = nil; progression = nil
+            log(L("Téléchargement annulé : il reprendra là où il s'est arrêté.", "Download cancelled: it will resume where it stopped."))
+            return nil
+        }
+        guard code == 0, tailleFichier(dest) == v.taille else {
+            fin(false, L("Téléchargement de macOS \(v.version) impossible : ", "Couldn't download macOS \(v.version): ")
+                + (code == 0 ? L("fichier incomplet.", "incomplete file.") : derniereLigne(sortie)))
+            return nil
+        }
+        fin(true, L("macOS \(v.version) téléchargé.", "macOS \(v.version) downloaded."))
+        return dest
     }
 }
 
@@ -978,6 +1063,9 @@ struct Fenetre: View {
     @State var ipsw: URL?  // nil = dernière version de macOS, téléchargée par Apple Configurator
     @State var derniereVersion: String?  // « 27.2.1 », lu dans le catalogue d'Apple
     @State var choixOuvert = false
+    @State var versions: [VersionIPSW]?  // dernière version signée de chaque macOS majeur ; nil = pas encore lue
+    @State var versionsEchec = false
+    @State var telechargement: Task<Void, Never>?
     @State var choisi = false
     @State var aPropos = false
     @State var majDispo = false
@@ -1275,6 +1363,13 @@ struct Fenetre: View {
                         .help(L("Réinstalle le micrologiciel et le système de secours, données conservées (toujours la dernière version de macOS). À essayer d'abord sur un Mac qui ne démarre plus.",
                                 "Reinstalls the firmware and recovery system, keeping the data (always the latest version of macOS). Try this first on a Mac that won't start."))
                 }
+                if let mac = c.macs.first, let v = ipsw.flatMap({ versionIPSW($0.lastPathComponent) }), let vs = versions,
+                   !vs.contains(where: { majeure($0.version) == majeure(v) }) {
+                    Label(L("macOS \(v) ne s'installera sans doute pas sur ce \(mac.nom) : trop ancien pour sa puce, ou plus signé par Apple.",
+                            "macOS \(v) probably won't install on this \(mac.nom): too old for its chip, or no longer signed by Apple."),
+                          systemImage: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                }
                 if let mac = c.macs.first, !bonMac {
                     Label(L("Le Mac branché est un \(mac.nom), pas un \(modele.nom). Choisis le bon modèle pour continuer.",
                             "The connected Mac is a \(mac.nom), not a \(modele.nom). Choose the right model to continue."),
@@ -1282,9 +1377,12 @@ struct Fenetre: View {
                         .foregroundStyle(.red)
                 }
                 if let p = c.progression {
-                    VStack(alignment: .leading, spacing: 4) {
-                        ProgressView(value: min(max(p, 0), 1))
-                        Text("\(c.etapeRestauration) — \(Int(p * 100)) %").font(.callout).foregroundStyle(.secondary)
+                    HStack(spacing: 12) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            ProgressView(value: min(max(p, 0), 1))
+                            Text("\(c.etapeRestauration) — \(Int(p * 100)) %").font(.callout).foregroundStyle(.secondary)
+                        }
+                        if let t = telechargement { Button(L("Annuler", "Cancel")) { t.cancel() } }
                     }
                 }
             }
@@ -1302,7 +1400,7 @@ struct Fenetre: View {
 
     /// Version de macOS que « Effacer et restaurer » installera : la dernière (numéro lu chez Apple) ou un fichier IPSW.
     var choixMacOS: some View {
-        let versionIPSW = ipsw.flatMap { $0.lastPathComponent.firstMatch(of: #/_(\d+(?:\.\d+)+)_/#) }.map { String($0.1) }
+        let versionIPSW = ipsw.flatMap { versionIPSW($0.lastPathComponent) }
         return HStack(spacing: 12) {
             Image(systemName: "apple.logo").font(.title2).foregroundStyle(.secondary).frame(width: 28)
             VStack(alignment: .leading, spacing: 2) {
@@ -1327,13 +1425,7 @@ struct Fenetre: View {
                         DispatchQueue.main.async { choisirIPSW() }  // après la fermeture du panneau
                     }
                     Divider().padding(.vertical, 4)
-                    // ipsw.me (non officiel) liste les fichiers hébergés par Apple et indique ceux qu'Apple signe encore.
-                    LigneChoix(icone: "arrow.down.circle", titre: L("Télécharger un IPSW", "Download an IPSW"),
-                               detail: L("Versions signées, sur ipsw.me", "Signed versions, on ipsw.me"), externe: true) {
-                        NSWorkspace.shared.open(URL(string: "https://ipsw.me/"
-                            + (c.macs.first.flatMap { $0.type.wholeMatch(of: #/Mac\d+,\d+/#) != nil ? "\($0.type)/" : nil } ?? "product/Mac/"))!)
-                        choixOuvert = false
-                    }
+                    autresVersions
                 }
                 .padding(6)
                 .frame(width: 340)
@@ -1343,6 +1435,45 @@ struct Fenetre: View {
         .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 8))
         .disabled(occupe)
         .task { derniereVersion = await derniereVersionMacOS() }
+        .task(id: c.macs.first?.type) {
+            versions = nil; versionsEchec = false
+            // Sans Mac en DFU : liste d'un Mac M1, qui accepte toutes les versions (macOS 11 et suivants).
+            if let v = await versionsSignees(c.macs.first?.type ?? "MacBookAir10,1") { versions = v } else { versionsEchec = true }
+        }
+    }
+
+    /// Dernière version de chaque macOS majeur qu'Apple signe encore (liste d'ipsw.me, non officiel), à télécharger dans Téléchargements.
+    @ViewBuilder var autresVersions: some View {
+        let autres = versions?.filter { $0.version != derniereVersion } ?? []
+        let note = { (t: String) in
+            Text(t).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                .padding(.horizontal, 10).padding(.vertical, 6)
+        }
+        if versionsEchec {
+            note(L("ipsw.me ne répond pas : impossible de lister les autres versions.", "ipsw.me isn't responding: can't list other versions."))
+        } else if versions == nil {
+            ProgressView().controlSize(.small).frame(maxWidth: .infinity).padding(6)
+        } else if autres.isEmpty {
+            note(L("Aucune autre version signée par Apple pour ce Mac.", "No other version signed by Apple for this Mac."))
+        } else {
+            note(c.macs.isEmpty
+                 ? L("Autres versions signées par Apple (d'après ipsw.me). Selon la puce du Mac, les plus anciennes ne s'installent pas : la liste s'ajuste quand il est en DFU.",
+                     "Other versions signed by Apple (according to ipsw.me). Depending on the Mac's chip, the oldest won't install: the list adjusts once it's in DFU.")
+                 : L("Autres versions signées par Apple pour ce Mac (d'après ipsw.me)", "Other versions signed by Apple for this Mac (according to ipsw.me)"))
+            ForEach(autres) { v in
+                let pret = tailleFichier(v.fichier) == v.taille
+                LigneChoix(icone: pret ? "doc" : "arrow.down.circle", titre: "macOS \(v.version)",
+                           detail: pret ? L("Déjà dans Téléchargements", "Already in Downloads")
+                               : L("\(v.taille / 1_000_000_000) Go à télécharger dans Téléchargements", "\(v.taille / 1_000_000_000) GB to download to Downloads"),
+                           coche: ipsw == v.fichier) {
+                    choixOuvert = false
+                    telechargement = Task {
+                        if let u = await c.telecharger(v) { ipsw = u }
+                        telechargement = nil
+                    }
+                }
+            }
+        }
     }
 
     /// Image macOS (.ipsw) à installer à la place de la dernière version. Seules les versions encore signées par Apple s'installent.
@@ -1488,5 +1619,15 @@ func autoTest() {
     let catalogue: [String: Any] = ["V": ["Mac14,2": ["a": ["Restore": ["ProductVersion": "27.9"]], "b": ["Restore": ["ProductVersion": "27.10"]]],
                                           "Unknown": [["ProductVersion": "26.4"]]]]
     precondition(plusRecenteVersion(catalogue) == "27.10" && plusRecenteVersion([:] as [String: Any]) == nil)
+    precondition(versionIPSW("UniversalMac_27.2.1_26B131_Restore.ipsw") == "27.2.1" && versionIPSW("macos.ipsw") == nil)
+    // Forme réelle d'api.ipsw.me (11/12/2026) : une version par majeure, signée, hébergée par Apple.
+    func fw(_ v: String, _ signe: Bool = true, _ url: String = "https://updates.cdn-apple.com/x/UniversalMac_V_Restore.ipsw") -> [String: Any] {
+        ["version": v, "buildid": "B" + v, "signed": signe, "filesize": 25_595_954_706, "url": url.replacing("V", with: v)]
+    }
+    let api = try! JSONSerialization.data(withJSONObject: ["identifier": "Mac14,2", "firmwares": [
+        fw("26.6.1"), fw("27.2.1"), fw("26.6.2"), fw("27.2"), fw("15.6.1", false), fw("14.6", true, "https://exemple.com/a.ipsw"),
+        fw("13.6", true, "https://updates.cdn-apple.com/.."), fw("12.6")]])
+    precondition(versionsParMajeure(api)?.map(\.version) == ["27.2.1", "26.6.2", "12.6"])
+    precondition(versionsParMajeure(Data("{}".utf8)) == nil)
     print("selftest OK")
 }

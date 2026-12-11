@@ -11,7 +11,8 @@ it puts the target Mac into DFU mode automatically, then erases it and reinstall
 
 1. **Pick the Mac to reset.** A diagram shows which port is its DFU port (from [Apple's DFU port table](https://support.apple.com/120694)), and the app shows when the cable is connected.
 2. **Enter DFU.** One click: the app sends the DFU command over the USB-C cable to the target Mac, even when it is turned off. No key combination needed. **Exit DFU** restarts it normally, without erasing anything.
-3. **Erase and restore.** The app checks that the Mac in DFU is the model you picked, then downloads the latest macOS (or uses an `.ipsw` file you choose, as long as Apple still signs that version) and restores the target Mac with Apple Configurator, with a progress bar.
+3. **Erase and restore.** The app checks that the Mac in DFU is the model you picked, then downloads the latest macOS and restores the target Mac with Apple Configurator, with a progress bar.
+   **Other version**: the menu lists the latest release of each macOS that Apple still signs (list from [ipsw.me](https://ipsw.me), files downloaded from Apple into Downloads; an interrupted download resumes). The file is the same for every Apple silicon Mac, but older versions don't install on newer chips (an M4 needs macOS 15 or later): once the Mac is in DFU, the list keeps only the versions it accepts, and the app warns you if the chosen one won't install. Or pick an `.ipsw` file you already have.
    Or **revive without erasing**: reinstalls the firmware and recovery system with the latest macOS and keeps the data. Try it first on a Mac that won't start.
 
 Every problem is reported in plain words: no cable detected, target not responding, wrong Mac connected, no internet, not enough disk space, download failure, target lost during the restore…
