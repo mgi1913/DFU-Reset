@@ -705,7 +705,7 @@ struct APropos: View {
             Text("DFU Reset").font(.title2.bold())
             Text("Version \(versionApp)").foregroundStyle(.secondary)
             Divider()
-            Text(L("Développé par Maxime Giquel et Claude Code", "Developed by Maxime Giquel and Claude Code")).multilineTextAlignment(.center)
+            Text(L("Développé par Maxime Giquel", "Developed by Maxime Giquel")).multilineTextAlignment(.center)
             Link("maxime@gnrs.ca", destination: URL(string: "mailto:maxime@gnrs.ca")!)
             Divider()
             Group {
@@ -1456,10 +1456,6 @@ struct Fenetre: View {
         } else if autres.isEmpty {
             note(L("Aucune autre version signée par Apple pour ce Mac.", "No other version signed by Apple for this Mac."))
         } else {
-            note(c.macs.isEmpty
-                 ? L("Autres versions signées par Apple (d'après ipsw.me). Selon la puce du Mac, les plus anciennes ne s'installent pas : la liste s'ajuste quand il est en DFU.",
-                     "Other versions signed by Apple (according to ipsw.me). Depending on the Mac's chip, the oldest won't install: the list adjusts once it's in DFU.")
-                 : L("Autres versions signées par Apple pour ce Mac (d'après ipsw.me)", "Other versions signed by Apple for this Mac (according to ipsw.me)"))
             ForEach(autres) { v in
                 let pret = tailleFichier(v.fichier) == v.taille
                 LigneChoix(icone: pret ? "doc" : "arrow.down.circle", titre: "macOS \(v.version)",
