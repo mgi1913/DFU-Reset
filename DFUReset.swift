@@ -696,8 +696,17 @@ struct ImageMac: View {
     }
 }
 
+/// Logo GitHub (Octicons « mark-github », licence MIT), en modèle pour suivre le thème.
+let logoGitHub: NSImage? = {
+    let svg = #"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><path d="M6.766 11.328c-2.063-.25-3.516-1.734-3.516-3.656 0-.781.281-1.625.75-2.188-.203-.515-.172-1.609.063-2.062.625-.078 1.468.25 1.968.703.594-.187 1.219-.281 1.985-.281.765 0 1.39.094 1.953.265.484-.437 1.344-.765 1.969-.687.218.422.25 1.515.046 2.047.5.593.766 1.39.766 2.203 0 1.922-1.453 3.375-3.547 3.64.531.344.89 1.094.89 1.954v1.625c0 .468.391.734.86.547C13.781 14.359 16 11.53 16 8.03 16 3.61 12.406 0 7.984 0 3.563 0 0 3.61 0 8.031a7.88 7.88 0 0 0 5.172 7.422c.422.156.828-.125.828-.547v-1.25c-.219.094-.5.156-.75.156-1.031 0-1.64-.562-2.078-1.609-.172-.422-.36-.672-.719-.719-.187-.015-.25-.093-.25-.187 0-.188.313-.328.625-.328.453 0 .844.281 1.25.86.313.452.64.655 1.031.655s.641-.14 1-.5c.266-.265.47-.5.657-.656"/></svg>"#
+    let image = NSImage(data: Data(svg.utf8))
+    image?.isTemplate = true
+    return image
+}()
+
 struct APropos: View {
     @State var maj = EtatMiseAJour.verification
+    @State var verifie = false  // « Vérifié » affiché un instant après une vérification manuelle
     @State var installation = false
     @State var erreurInstallation: String?
 
@@ -708,13 +717,22 @@ struct APropos: View {
             Text("Version \(versionApp)").foregroundStyle(.secondary)
             Divider()
             Text(L("Développé par Maxime Giquel", "Developed by Maxime Giquel")).multilineTextAlignment(.center)
-            Link("dfu-reset@gnrs.ca", destination: URL(string: "mailto:dfu-reset@gnrs.ca")!)
-            Link("github.com/\(depotGitHub)", destination: URL(string: "https://github.com/\(depotGitHub)")!)
+            Link(destination: URL(string: "mailto:dfu-reset@gnrs.ca")!) { Label("dfu-reset@gnrs.ca", systemImage: "envelope") }
+            Link(destination: URL(string: "https://github.com/\(depotGitHub)")!) {
+                Label {
+                    Text("github.com/\(depotGitHub)")
+                } icon: {
+                    if let logoGitHub { Image(nsImage: logoGitHub).resizable().scaledToFit().frame(width: 13, height: 13) }
+                    else { Image(systemName: "chevron.left.forwardslash.chevron.right") }
+                }
+            }
             Divider()
             Group {
                 switch maj {
                 case .verification:
                     HStack(spacing: 6) { ProgressView().controlSize(.small); Text(L("Recherche de mises à jour…", "Checking for updates…")) }
+                case .aJour where verifie:
+                    Label(L("Vérifié", "Checked"), systemImage: "checkmark.circle.fill").foregroundStyle(.green)
                 case .aJour:
                     HStack(spacing: 8) {
                         Label(L("À jour", "Up to date"), systemImage: "checkmark.circle.fill").foregroundStyle(.green)
@@ -743,15 +761,39 @@ struct APropos: View {
                 }
             }
             .font(.callout).multilineTextAlignment(.center)
+            .id(cleEtat)
+            .transition(.blurReplace)
         }
         .padding(20)
         .frame(width: 290)
         .task { maj = await verifierMiseAJour() }
     }
 
+    /// Change à chaque état affiché, pour la transition floue.
+    var cleEtat: String {
+        switch maj {
+        case .verification: "verification"
+        case .aJour: verifie ? "verifie" : "ajour"
+        case .nouvelle: "nouvelle"
+        case .erreur: "erreur"
+        }
+    }
+
+    /// Vérification manuelle : « Vérification… » au moins 1 s (sinon invisible), puis « Vérifié » un instant si c'est à jour.
+    func verifierMaintenant() async {
+        withAnimation(.easeInOut(duration: 0.3)) { maj = .verification }
+        async let resultat = verifierMiseAJour()
+        try? await Task.sleep(for: .seconds(1))
+        let r = await resultat
+        guard case .aJour = r else { return withAnimation(.easeInOut(duration: 0.3)) { maj = r } }
+        withAnimation(.easeInOut(duration: 0.3)) { verifie = true; maj = .aJour }
+        try? await Task.sleep(for: .seconds(1.5))
+        withAnimation(.easeInOut(duration: 0.3)) { verifie = false }
+    }
+
     var boutonVerifier: some View {
         Button {
-            Task { maj = .verification; maj = await verifierMiseAJour() }
+            Task { await verifierMaintenant() }
         } label: { Image(systemName: "arrow.clockwise") }
             .buttonStyle(.borderless)
             .help(L("Rechercher les mises à jour", "Check for updates"))
