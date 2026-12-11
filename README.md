@@ -7,6 +7,21 @@ it puts the target Mac into DFU mode automatically, then erases it and reinstall
 
 ---
 
+<table>
+  <tr>
+    <td width="50%"><img src="docs/screenshot-choose-light.png" alt="Choose the Mac to reset"><br>
+      <b>1. Pick the Mac to reset.</b> Every Apple silicon model, with a check that everything is ready before you start.</td>
+    <td width="50%"><img src="docs/screenshot-dfu-light.png" alt="Target Mac connected and in DFU mode"><br>
+      <b>2. Connect it and enter DFU.</b> The diagram shows which port to use. One click puts the Mac in DFU mode, no key combination needed.</td>
+  </tr>
+  <tr>
+    <td width="50%"><img src="docs/screenshot-choose-dark.png" alt="Choose the Mac to reset, dark mode"><br>
+      <b>Light and dark mode.</b> The app follows your Mac's appearance and language (English or French).</td>
+    <td width="50%"><img src="docs/screenshot-restore-dark.png" alt="Restore in progress, dark mode"><br>
+      <b>3. Erase and restore.</b> The latest macOS (or an older one) is downloaded and installed, with live progress.</td>
+  </tr>
+</table>
+
 ## What it does
 
 1. **Pick the Mac to reset.** A diagram shows which port is its DFU port (from [Apple's DFU port table](https://support.apple.com/120694)), and the app shows when the cable is connected.
@@ -71,7 +86,6 @@ Requires Xcode (or the Command Line Tools). `build.sh` fetches a pinned version 
 ## Credits
 
 - [macvdmtool](https://github.com/AsahiLinux/macvdmtool) by the Asahi Linux contributors (Apache-2.0): sends the DFU command over USB-C. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
-- Mac pictures are read at runtime from macOS itself (the ones shown in *About This Mac*); none are bundled. Port diagrams are drawn by the app.
 
 ## License
 
