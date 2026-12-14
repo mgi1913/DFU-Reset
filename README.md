@@ -5,6 +5,15 @@
 <p align="center">A small native macOS app that fully resets an Apple silicon Mac over a USB-C cable:<br>
 it puts the target Mac into DFU mode automatically, then erases it and reinstalls the latest macOS.</p>
 
+<p align="center"><a href="https://github.com/mgi1913/DFU-Reset/releases/latest"><img src="https://img.shields.io/github/v/release/mgi1913/DFU-Reset?label=Download&logo=apple&style=for-the-badge&color=0a84ff" alt="Download DFU Reset"></a></p>
+
+<p align="center">
+  <img src="https://img.shields.io/badge/macOS-14%2B-000000?logo=apple" alt="macOS 14 or later">
+  <img src="https://img.shields.io/badge/Apple%20silicon-M1%20and%20later-555555" alt="Apple silicon">
+  <img src="https://img.shields.io/badge/SwiftUI-native-F05138?logo=swift&logoColor=white" alt="SwiftUI">
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/mgi1913/DFU-Reset?color=2ea44f" alt="MIT license"></a>
+</p>
+
 ---
 
 <table>
