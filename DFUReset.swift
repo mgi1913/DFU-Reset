@@ -339,11 +339,33 @@ func diagnosticDFU(_ s: String) -> String {
              "The command was sent but the target Mac didn't show up in DFU: check that it's in its DFU port, or use manual DFU.")
 }
 
+/// Seules les lignes d'erreur comptent : la progression contient « Téléchargement du système » même quand tout va bien.
+func lignesErreur(_ sortie: String) -> [Substring] {
+    sortie.split(whereSeparator: \.isNewline)
+        .filter { $0.localizedCaseInsensitiveContains("error") || $0.contains("failed") || $0.contains("Code:") }
+}
+
+func erreurReseau(_ s: String) -> Bool {
+    ["nsurlerror", "download", "télécharg", "network", "réseau", "internet", "timed out", "offline"].contains(where: s.contains)
+}
+
+/// Coupure réseau pendant le téléchargement (étape 1 ou 2 selon les cas) : rien n'est encore écrit sur le Mac cible, on peut relancer.
+/// Jamais à partir de l'étape 3, ni à la dernière étape (installation).
+func coupurePendantTelechargement(_ sortie: String) -> Bool {
+    let s = lignesErreur(sortie).joined(separator: "\n").lowercased()
+    guard erreurReseau(s), !s.contains("4042"), !s.contains("transition") else { return false }
+    return !decoderUnicode(sortie).matches(of: #/(?:tape|Step)\D(\d+)\D+(\d+)|\[(\d+)\/(\d+)\]/#).contains {
+        let n = Int($0.1 ?? $0.3 ?? "") ?? 0
+        return n > 2 || n == Int($0.2 ?? $0.4 ?? "")
+    }
+}
+
+/// Codes de curl dus au réseau (DNS, connexion, transfert coupé ou figé, TLS, HTTP/2) : reprendre a un sens. Pas les autres (HTTP 404, disque plein…).
+let coupuresCurl: Set<Int32> = [5, 6, 7, 16, 18, 28, 35, 52, 55, 56, 92]
+
 // shortcut: classement par mots-clés des lignes d'erreur de cfgutil ; à affiner avec les vrais messages vus dans le journal.
 func diagnosticRestauration(_ sortie: String) -> String {
-    // Seules les lignes d'erreur comptent : la progression contient « Téléchargement du système » même quand tout va bien.
-    let erreurs = sortie.split(whereSeparator: \.isNewline)
-        .filter { $0.localizedCaseInsensitiveContains("error") || $0.contains("failed") || $0.contains("Code:") }
+    let erreurs = lignesErreur(sortie)
     let s = erreurs.joined(separator: "\n").lowercased()
     if s.contains("4042") || s.contains("transition") {
         return L("Le Mac cible a redémarré en fin de restauration mais n'est pas réapparu sur le câble (erreur 4042). "
@@ -354,7 +376,7 @@ func diagnosticRestauration(_ sortie: String) -> String {
                  + "Put the target Mac back in DFU and try again with this Mac unlocked. If it happens again, the target Mac's SSD may be at fault.")
     }
     let relance = L(" Le Mac cible reste en DFU, rien n'est cassé : relance.", " The target Mac stays in DFU, nothing is broken: try again.")
-    if ["nsurlerror", "download", "télécharg", "network", "réseau", "internet", "timed out", "offline"].contains(where: s.contains) {
+    if erreurReseau(s) {
         return L("Problème de téléchargement de macOS : vérifie la connexion Internet.", "macOS download problem: check the internet connection.") + relance
     }
     if ["space", "espace"].contains(where: s.contains) {
@@ -408,8 +430,9 @@ func lancer(_ chemin: String, _ args: [String], ligne: @escaping (String) -> Voi
     @Published var tache: String? { didSet { appOccupee = tache != nil } }  // étape en cours ; nil = rien en cours
     @Published var erreur: String?
     @Published var succes: String?
-    @Published var progression: Double?   // 0…1 pendant la restauration
-    @Published var etapeRestauration = ""
+    @Published var progression: Double? { didSet { if progression != oldValue { palierDepuis = Date() } } }  // 0…1 pendant la restauration
+    @Published var etapeRestauration = "" { didSet { if etapeRestauration != oldValue { palierDepuis = Date() } } }
+    @Published var palierDepuis = Date()  // dernier changement d'étape ou de pourcentage
     @Published var journal: [String] = []
     @Published var internet: Bool?        // nil = vérification en cours
     @Published var disqueLibre: Int64 = 0
@@ -420,10 +443,27 @@ func lancer(_ chemin: String, _ args: [String], ligne: @escaping (String) -> Voi
     var enReset = false
     let configurator = FileManager.default.isExecutableFile(atPath: cfgutil)
 
+    func appleJoignable() async -> Bool {
+        await lancer("/usr/bin/curl", ["-s", "-o", "/dev/null", "--max-time", "10", "https://updates.cdn-apple.com"]).0 == 0
+    }
+
+    /// Après une coupure (Wi-Fi, changement de VPN) : attend le retour des serveurs Apple, 5 min max. false = pas revenu, ou annulé.
+    func attendreInternet() async -> Bool {
+        etapeRestauration = L("Connexion perdue : reprise automatique…", "Connection lost: resuming automatically…")
+        log(etapeRestauration)
+        let limite = Date().addingTimeInterval(300)
+        while Date() < limite {
+            try? await Task.sleep(for: .seconds(5))  // laisse au VPN le temps de s'établir
+            if Task.isCancelled { return false }
+            if await appleJoignable() { return true }
+        }
+        return false
+    }
+
     func verifierTout() async {
         internet = nil; sansMotDePasse = nil
         disqueLibre = espaceLibre()
-        internet = await lancer("/usr/bin/curl", ["-s", "-o", "/dev/null", "--max-time", "10", "https://updates.cdn-apple.com"]).0 == 0
+        internet = await appleJoignable()
         sansMotDePasse = await lancer("/usr/bin/sudo", ["-n", "-l", vdmInstalle]).0 == 0
             && FileManager.default.contentsEqual(atPath: vdmInstalle, andPath: vdmtool)  // à refaire après une recompilation
     }
@@ -595,9 +635,8 @@ func lancer(_ chemin: String, _ args: [String], ligne: @escaping (String) -> Voi
             return fin(false, L("Le Mac en DFU est un \(mac.nom), pas un \(nomModele) : rien n'a été fait.", "The Mac in DFU is a \(mac.nom), not a \(nomModele): nothing was done."))
         }
         let ipsw = reparer ? nil : ipsw
-        let (net, _) = await lancer("/usr/bin/curl", ["-s", "-o", "/dev/null", "--max-time", "10", "https://updates.cdn-apple.com"])
         // Même avec un IPSW local, Apple doit signer l'installation en ligne.
-        guard net == 0 else {
+        guard await appleJoignable() else {
             return fin(false, L("Pas d'accès aux serveurs Apple (updates.cdn-apple.com) : vérifie la connexion Internet, sinon macOS ne pourra pas être installé.",
                                 "No access to Apple servers (updates.cdn-apple.com): check the internet connection, otherwise macOS can't be installed."))
         }
@@ -617,8 +656,14 @@ func lancer(_ chemin: String, _ args: [String], ligne: @escaping (String) -> Voi
         // Ni veille ni verrouillage : verrouillé, ce Mac bloque le Mac cible quand il redémarre (« nouvel accessoire », erreur 4042).
         let activite = ProcessInfo.processInfo.beginActivity(
             options: [.idleSystemSleepDisabled, .idleDisplaySleepDisabled, .userInitiated], reason: "Restauration DFU")
-        let (code, sortie) = await lancer(cfgutil, ["-e", mac.ecid, "--progress", reparer ? "revive" : "restore"] + (ipsw.map { ["-I", $0.path] } ?? []),
+        var code: Int32 = 0, sortie = ""
+        for essai in 1...5 {
+            (code, sortie) = await lancer(cfgutil, ["-e", mac.ecid, "--progress", reparer ? "revive" : "restore"] + (ipsw.map { ["-I", $0.path] } ?? []),
                                           ligne: versPrincipal { c, l in c.ligneRestauration(l) })
+            guard code != 0, essai < 5, coupurePendantTelechargement(sortie), await attendreInternet() else { break }
+            await lireMacs()
+            guard macs == [mac] else { break }  // le Mac cible n'est plus en DFU, ou un autre est apparu
+        }
         ProcessInfo.processInfo.endActivity(activite)
         if code == 0 {
             fin(true, reparer ? L("Réparation terminée : le Mac cible redémarre, ses données sont intactes.",
@@ -654,7 +699,16 @@ func lancer(_ chemin: String, _ args: [String], ligne: @escaping (String) -> Voi
                 try? await Task.sleep(for: .seconds(1))
             }
         }
-        let (code, sortie) = await lancer("/usr/bin/curl", ["-fsSL", "-C", "-", "-o", dest.path, v.url.absoluteString])
+        var code: Int32 = 0, sortie = "", echecs = 0
+        while !Task.isCancelled {
+            let avant = tailleFichier(dest)
+            // Un changement de VPN peut figer la connexion sans la couper : 30 s sans données = coupure.
+            (code, sortie) = await lancer("/usr/bin/curl", ["-fsSL", "--connect-timeout", "15", "--speed-limit", "1", "--speed-time", "30",
+                                                            "-C", "-", "-o", dest.path, v.url.absoluteString])
+            echecs = tailleFichier(dest) > avant ? 0 : echecs + 1
+            guard coupuresCurl.contains(code), echecs < 5, !Task.isCancelled, await attendreInternet() else { break }
+            etapeRestauration = L("Téléchargement de macOS \(v.version)", "Downloading macOS \(v.version)")
+        }
         suivi.cancel()
         if Task.isCancelled {
             tache = nil; progression = nil
@@ -1436,7 +1490,15 @@ struct Fenetre: View {
                     HStack(spacing: 12) {
                         VStack(alignment: .leading, spacing: 4) {
                             ProgressView(value: min(max(p, 0), 1))
-                            Text("\(c.etapeRestauration) — \(Int(p * 100)) %").font(.callout).foregroundStyle(.secondary)
+                            // cfgutil avance par paliers (10 %, ou 33 % à l'installation) : le chrono montre que ça travaille.
+                            (Text("\(c.etapeRestauration) — \(Int(p * 100)) %")
+                             + (c.enReset ? Text(L(" · depuis ", " · for ")) + Text(c.palierDepuis, style: .timer) : Text("")))
+                                .font(.callout).monospacedDigit().foregroundStyle(.secondary)
+                            if c.enReset && c.etapeRestauration.contains("Install") {
+                                Text(L("Cette étape peut rester plus de 10 min sur le même pourcentage, c'est normal.",
+                                       "This step can stay on the same percentage for over 10 min, that's normal."))
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
                         }
                         if let t = telechargement { Button(L("Annuler", "Cancel")) { t.cancel() } }
                     }
@@ -1649,6 +1711,18 @@ func autoTest() {
         """#
     precondition(diagnosticRestauration(reel).contains("4042"))
     precondition(diagnosticRestauration("T\u{e9}l\u{e9}chargement du syst\u{e8}me 100%\ncfgutil: error: bizarre").contains("bizarre"))
+
+    // Relance automatique : seulement pour une erreur réseau, et jamais une fois le téléchargement passé.
+    let coupure = "\ncfgutil: error: The network connection was lost.\n(Domain: NSURLErrorDomain Code: -1005)"
+    precondition(coupurePendantTelechargement(#"Step = "\U00c9tape\U00a01 sur 4\U00a0: T\U00e9l\U00e9chargement";"# + coupure))
+    precondition(coupurePendantTelechargement("Step 1 of 4: Downloading [1/4] 23%" + coupure))
+    // Coupure réelle du 22/12/2026 : le téléchargement était l'étape 2.
+    precondition(coupurePendantTelechargement("Étape 2 sur 4 : Téléchargement du système [2/4] 0%\nTcfgutil: error: La connexion réseau a été perdue.\n(Domain: NSURLErrorDomain Code: -1005)"))
+    precondition(coupurePendantTelechargement(#"Step = "\U00c9tape\U00a02 sur 4\U00a0: X";"# + coupure))
+    precondition(!coupurePendantTelechargement(#"Step = "\U00c9tape\U00a03 sur 4\U00a0: X";"# + coupure))
+    precondition(!coupurePendantTelechargement("Step 2 of 2: X" + coupure) && !coupurePendantTelechargement("X [2/2] 5%" + coupure))
+    precondition(!coupurePendantTelechargement("Installing [4/4] 23%" + coupure) && !coupurePendantTelechargement(reel))
+    precondition(!coupurePendantTelechargement("cfgutil: error: The device was disconnected"))
 
     precondition(plusRecente("v0.2", que: "0.1") && plusRecente("V0.10", que: "0.9") && plusRecente("1.0", que: "0.9"))
     precondition(!plusRecente("v0.1", que: "0.1") && !plusRecente("0.1", que: "0.2"))
